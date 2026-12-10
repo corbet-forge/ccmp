@@ -12,10 +12,17 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 ccmp: build a Rust project for one row of the target table
 
-  ccmp build --row ID [-p PKG]... [--bin NAME]... [--profile P] [--tests]
-             [--manifest-path PATH] [--out DIR] [-- CARGO_ARGS...]
-      build the workspace for one row with the row's driver; write <bin>-<row>[.exe] (or tests-<row>/
-      with --tests) and ccmp-<row>.json into DIR (default <target-dir>/ccmp/<row>)
+  ccmp build --row ID [-p PKG]... [--bin NAME]... [--profile P] [--manifest-path PATH]
+             [--out DIR] [--tests [--root DIR] [--source PATH]...] [-- CARGO_ARGS...]
+      build the workspace for one row with the row's driver; write <bin>-<row>[.exe] and ccmp-<row>.json
+      into DIR (default <target-dir>/ccmp/<row>).
+      --tests builds the test executables instead, below the fixed root DIR (default
+      /var/tmp/ccmp-<workspace>-<row>) from the tracked files of the workspace and of each --source PATH
+      (relative to the Git top), and writes the bundle tests-<row>.tar.gz
+  ccmp test --bundle FILE [--skip FILE] [--report FILE] [-- TEST_ARGS...]
+      on the row's executor: unpack the bundle at its root, run every test executable in its package
+      directory, write the report; exit 1 unless every executable passed (tests the skip list names
+      are left out) and at least one test ran
   ccmp env --row ID
       print the variables a plain `cargo build/check --target` needs for the row (shell exports)
   ccmp rows [--project DIR]
@@ -49,6 +56,7 @@ fn absolute(p: &Path) -> Result<PathBuf> {
 fn build(mut args: Args) -> Result<()> {
     let (mut row, mut packages, mut bins) = (None, Vec::new(), Vec::new());
     let (mut profile, mut tests, mut manifest, mut out) = ("release".to_owned(), false, None, None);
+    let (mut root, mut sources) = (None, Vec::new());
     let mut cargo_args = Vec::new();
     while let Some(a) = args.rest.next() {
         match a.to_str() {
@@ -62,6 +70,8 @@ fn build(mut args: Args) -> Result<()> {
                 manifest = Some(PathBuf::from(args.value("--manifest-path")?))
             }
             Some("--out") => out = Some(PathBuf::from(args.value("--out")?)),
+            Some("--root") => root = Some(PathBuf::from(args.value("--root")?)),
+            Some("--source") => sources.push(args.value("--source")?),
             Some("--") => cargo_args.extend(args.rest.by_ref()),
             _ => {
                 return Err(fail(format!(
@@ -75,24 +85,73 @@ fn build(mut args: Args) -> Result<()> {
     let table = Table::builtin();
     let row = table.row(&row_id)?;
     let tools = Tools::from_env()?;
+    if !tests && (root.is_some() || !sources.is_empty()) {
+        return Err(fail("--root and --source belong to a test build (--tests)"));
+    }
     let manifest = absolute(&manifest.unwrap_or_else(|| PathBuf::from("Cargo.toml")))?;
     let ws = Workspace::load(Path::new("cargo"), &manifest)?;
-    let selection = ws.select(&packages, &bins)?;
     let out = match out {
         Some(o) => absolute(&o)?,
         None => ws.target_directory().join("ccmp").join(&row.id),
     };
+    // a test build runs on a copy of the tracked files below the fixed root
+    let (claim, copied) = if tests {
+        let dir = match root {
+            Some(r) => absolute(&r)?,
+            None => PathBuf::from(format!(
+                "/var/tmp/ccmp-{}-{}",
+                ws.root()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "project".into()),
+                row.id
+            )),
+        };
+        let claim = ccmp::bundle::Root::claim(&dir, true)?;
+        let top = ccmp::bundle::git_top(ws.root())?;
+        let ws_rel = ws
+            .root()
+            .strip_prefix(&top)
+            .map_err(|_| fail("the workspace is not below its Git top"))?;
+        let mut paths = vec![if ws_rel.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            ws_rel.to_string_lossy().into_owned()
+        }];
+        paths.extend(sources);
+        let copied = ccmp::bundle::copy_tracked(&top, &paths, &claim.src())?;
+        let manifest_rel = manifest
+            .strip_prefix(&top)
+            .map_err(|_| fail("the manifest is not below the Git top"))?;
+        (Some((claim, manifest_rel.to_path_buf())), copied)
+    } else {
+        (None, Vec::new())
+    };
+    let (ws, manifest, target_dir) = match &claim {
+        Some((c, manifest_rel)) => {
+            let m = c.src().join(manifest_rel);
+            (Workspace::load(Path::new("cargo"), &m)?, m, c.target())
+        }
+        None => {
+            let t = ws.target_directory().to_path_buf();
+            (ws, manifest, t)
+        }
+    };
+    let selection = ws.select(&packages, &bins)?;
     let req = Request {
         row,
         manifest,
         workspace_root: ws.root().to_path_buf(),
+        root: claim.as_ref().map(|(c, _)| c.dir().to_path_buf()),
+        sources: copied,
         selection,
         profile,
         tests,
         locked: true,
         cargo_args,
     };
-    let m = ccmp::build::run(&req, &tools, table.tested(row), ws.target_directory(), &out)?;
+    let m = ccmp::build::run(&req, &tools, table.tested(row), &target_dir, &out)?;
+    drop(claim);
     for f in &m.files {
         println!("{}  {}", f.sha256, out.join(&f.path).display());
     }
@@ -104,6 +163,47 @@ fn build(mut args: Args) -> Result<()> {
         out.display()
     );
     Ok(())
+}
+
+fn test(mut args: Args) -> Result<bool> {
+    let (mut bundle, mut skip, mut report, mut extra) = (None, None, None, Vec::new());
+    while let Some(a) = args.rest.next() {
+        match a.to_str() {
+            Some("--bundle") => bundle = Some(PathBuf::from(args.value("--bundle")?)),
+            Some("--skip") => skip = Some(PathBuf::from(args.value("--skip")?)),
+            Some("--report") => report = Some(PathBuf::from(args.value("--report")?)),
+            Some("--") => extra.extend(args.rest.by_ref()),
+            _ => {
+                return Err(fail(format!(
+                    "test: unknown argument {}\n\n{USAGE}",
+                    a.to_string_lossy()
+                )))
+            }
+        }
+    }
+    let bundle = absolute(&bundle.ok_or_else(|| fail("test needs --bundle"))?)?;
+    let skip = match skip {
+        Some(p) => ccmp::suite::parse_skip(
+            &std::fs::read_to_string(&p).map_err(|e| fail(format!("{}: {e}", p.display())))?,
+        ),
+        None => Vec::new(),
+    };
+    let r = ccmp::suite::run(&bundle, &skip, &extra)?;
+    let json = serde_json::to_string_pretty(&r).unwrap_or_default() + "\n";
+    if let Some(p) = report {
+        std::fs::write(&p, &json).map_err(|e| fail(format!("{}: {e}", p.display())))?;
+    }
+    eprintln!(
+        "ccmp: row {}: {} passed, {} failed, {} ignored, {} left out in {} test executables: {}",
+        r.row,
+        r.counts.passed,
+        r.counts.failed,
+        r.counts.ignored,
+        r.counts.filtered_out,
+        r.executables,
+        if r.ok { "ok" } else { "FAILED" }
+    );
+    Ok(r.ok)
 }
 
 fn shell_quote(v: &str) -> String {
@@ -227,6 +327,11 @@ fn main() -> ExitCode {
     let result = match cmd.as_str() {
         "build" => build(args),
         "env" => env(args),
+        "test" => match test(args) {
+            Ok(true) => Ok(()),
+            Ok(false) => return ExitCode::FAILURE,
+            Err(e) => Err(e),
+        },
         "rows" => rows(args),
         "doctor" => doctor(),
         "help" | "--help" | "-h" => {

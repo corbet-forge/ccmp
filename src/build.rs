@@ -1,13 +1,13 @@
 //! `ccmp build`: run a driver's invocation, collect and check what it produced, and write the manifest.
 //!
-//! The output directory receives `<bin>-<row>[.exe]` for a binary build, or `tests-<row>/` (the test executables
-//! and `suite.json`) for a test build, and `ccmp-<row>.json`: the row, the tools and their identities, and the
-//! sha256 and size of every file.
+//! The output directory receives `<bin>-<row>[.exe]` for a binary build, or the test bundle `tests-<row>.tar.gz`
+//! (see [`crate::bundle`]) for a test build, and `ccmp-<row>.json`: the row, the tools and their identities, and
+//! the sha256 and size of every file.
 
 use crate::driver::{self, Request};
 use crate::table::{Driver, Row};
 use crate::tools::Tools;
-use crate::{fail, shim, Result};
+use crate::{bundle, fail, shim, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -67,6 +67,62 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// What a test build produced, from cargo's JSON messages.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Artifacts {
+    /// Test executables (`compiler-artifact` of a test profile) and the package directory of each.
+    pub tests: Vec<(PathBuf, PathBuf)>,
+    /// The binaries built beside them (integration tests drive them through `CARGO_BIN_EXE_<name>`).
+    pub bins: Vec<PathBuf>,
+}
+
+pub fn artifacts(stdout: &[u8]) -> Artifacts {
+    let mut a = Artifacts::default();
+    for m in String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| m["reason"] == "compiler-artifact")
+    {
+        let Some(exe) = m["executable"].as_str().map(PathBuf::from) else {
+            continue;
+        };
+        if m["profile"]["test"] == true {
+            let dir = m["manifest_path"]
+                .as_str()
+                .and_then(|p| Path::new(p).parent())
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            a.tests.push((exe, dir));
+        } else if m["target"]["kind"]
+            .as_array()
+            .is_some_and(|k| k.iter().any(|k| k == "bin"))
+        {
+            a.bins.push(exe);
+        }
+    }
+    a.tests.sort();
+    a.tests.dedup();
+    a.bins.sort();
+    a.bins.dedup();
+    a
+}
+
+/// `p` relative to `base`, with `/` separators, or an error naming what was expected.
+fn relative(p: &Path, base: &Path, what: &str) -> Result<String> {
+    let rel = p.strip_prefix(base).map_err(|_| {
+        fail(format!(
+            "{what} {} is not below {}",
+            p.display(),
+            base.display()
+        ))
+    })?;
+    Ok(rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
 /// The first line a tool prints about its version, or why there is none.
 fn identity(program: &Path, args: &[&str]) -> String {
     match Command::new(program).args(args).output() {
@@ -89,6 +145,7 @@ fn identity(program: &Path, args: &[&str]) -> String {
 
 /// zig keeps every object file of a link open: a crate with hundreds of codegen units fails at the usual soft limit
 /// of 1024 descriptors. The soft limit goes to the hard one; cargo and zig inherit it.
+#[cfg(unix)]
 fn raise_fd_limit() {
     use rustix::process::{getrlimit, setrlimit, Resource};
     let mut limit = getrlimit(Resource::Nofile);
@@ -110,19 +167,6 @@ fn objects_in(dir: &Path) -> Vec<String> {
         })
         .unwrap_or_default();
     v.sort();
-    v
-}
-
-/// The test executables of cargo's JSON messages (`compiler-artifact` of a test profile with an executable).
-pub fn test_executables(stdout: &[u8]) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = String::from_utf8_lossy(stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["profile"]["test"] == true)
-        .filter_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .collect();
-    v.sort();
-    v.dedup();
     v
 }
 
@@ -225,7 +269,14 @@ pub fn run(
     if row.driver == Driver::Apple {
         let exe =
             std::env::current_exe().map_err(|e| fail(format!("cannot find this program: {e}")))?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&exe, scratch.0.join(shim::NAME))?;
+        #[cfg(not(unix))]
+        return Err(fail(format!(
+            "the apple driver runs on a Unix build host ({} cannot stand in for zig here)",
+            exe.display()
+        )));
+        #[cfg(unix)]
         raise_fd_limit();
     }
     let inv = driver::plan(req, tools, &scratch.0)?;
@@ -312,47 +363,71 @@ pub fn run(
     std::fs::create_dir_all(out)?;
     let mut files = Vec::new();
     if req.tests {
-        let exes = test_executables(&stdout);
-        if exes.is_empty() {
+        let root = req
+            .root
+            .as_deref()
+            .ok_or_else(|| fail("a test build needs its fixed root"))?;
+        let found = artifacts(&stdout);
+        if found.tests.is_empty() {
             return Err(fail(format!(
                 "the test build of row {} produced no test executable",
                 row.id
             )));
         }
-        let dir = out.join(format!("tests-{}", row.id));
+        let stage = scratch.0.join("bundle");
+        let mut entries: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut checks = BTreeMap::new();
         let mut tests = Vec::new();
-        let mut sums = BTreeMap::new();
-        for exe in &exes {
-            let name = exe
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let dst = dir.join(&name);
-            let check = finish(row, req, tools, exe, &dst)?;
-            let bytes = std::fs::read(&dst)?;
-            let sum = sha256_hex(&bytes);
-            sums.insert(name.clone(), sum.clone());
-            tests.push(name.clone());
-            files.push(File {
-                path: format!("tests-{}/{name}", row.id),
-                kind: "test",
-                sha256: sum,
-                bytes: bytes.len() as u64,
-                check,
+        for exe in found.tests.iter().map(|(e, _)| e).chain(&found.bins) {
+            let name = format!("target/{}", relative(exe, target_dir, "the executable")?);
+            let staged = stage.join(&name);
+            checks.insert(name.clone(), finish(row, req, tools, exe, &staged)?);
+            entries.insert(name, staged);
+        }
+        for (exe, dir) in &found.tests {
+            tests.push(bundle::Test {
+                exe: format!("target/{}", relative(exe, target_dir, "the executable")?),
+                cwd: format!("src/{}", relative(dir, &root.join("src"), "the package")?)
+                    .trim_end_matches('/')
+                    .to_owned(),
             });
         }
-        let suite = serde_json::json!({
-            "schema": 1,
-            "row": row.id,
-            "triple": row.triple,
-            "src": req.manifest.parent().map(|p| p.display().to_string()),
-            "tests": tests,
-            "files": sums,
+        for rel in &req.sources {
+            entries.insert(format!("src/{rel}"), root.join("src").join(rel));
+        }
+        let fingerprints = entries
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), bundle::fingerprint(v)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let suite = bundle::Suite {
+            schema: 1,
+            row: row.id.clone(),
+            triple: row.triple.clone(),
+            root: root.display().to_string(),
+            tests,
+            files: fingerprints,
+        };
+        let name = format!("tests-{}.tar.gz", row.id);
+        let archive = out.join(&name);
+        bundle::write(&archive, &suite, &entries)?;
+        let bytes = std::fs::metadata(&archive)?.len();
+        files.push(File {
+            path: name,
+            kind: "tests",
+            sha256: bundle::fingerprint(&archive)?,
+            bytes,
+            check: format!(
+                "{} test executables, {} binaries, {} source files; {}",
+                suite.tests.len(),
+                found.bins.len(),
+                req.sources.len(),
+                checks
+                    .values()
+                    .next()
+                    .map(String::as_str)
+                    .unwrap_or_default()
+            ),
         });
-        std::fs::write(
-            dir.join("suite.json"),
-            serde_json::to_string_pretty(&suite).unwrap_or_default() + "\n",
-        )?;
     } else {
         if req.selection.bins.is_empty() {
             return Err(fail("the selected packages have no binary to build"));
@@ -406,6 +481,27 @@ pub fn run(
             identity(&tools.path("apple", "rcodesign")?, &["--version"]),
         );
     }
+    match row.driver {
+        Driver::LlvmMingw => {
+            let root = tools.path("llvm-mingw", "root")?;
+            let name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            ids.insert("llvm-mingw".to_owned(), name);
+            ids.insert(
+                "clang".to_owned(),
+                identity(&root.join("bin/clang"), &["--version"]),
+            );
+        }
+        Driver::Pkgscross => {
+            let cc = tools
+                .path("pkgscross", &row.triple)?
+                .join(format!("bin/{}-cc", row.triple));
+            ids.insert("cc".to_owned(), identity(&cc, &["--version"]));
+        }
+        _ => {}
+    }
     if let Some(g) = req
         .selection
         .settings
@@ -442,20 +538,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_executables_come_from_cargo_messages() {
-        let out = br#"{"reason":"compiler-artifact","profile":{"test":true},"executable":"/t/x86_64-apple-darwin/debug/deps/app-1"}
-{"reason":"compiler-artifact","profile":{"test":false},"executable":"/t/x86_64-apple-darwin/debug/app"}
-{"reason":"compiler-artifact","profile":{"test":true},"executable":null}
+    fn test_and_binary_artifacts_come_from_cargo_messages() {
+        let out = br#"{"reason":"compiler-artifact","manifest_path":"/r/src/app/Cargo.toml","target":{"kind":["bin"]},"profile":{"test":true},"executable":"/r/target/t/debug/deps/app-1"}
+{"reason":"compiler-artifact","manifest_path":"/r/src/app/Cargo.toml","target":{"kind":["bin"]},"profile":{"test":false},"executable":"/r/target/t/debug/app"}
+{"reason":"compiler-artifact","manifest_path":"/r/src/lib/Cargo.toml","target":{"kind":["lib"]},"profile":{"test":false},"executable":null}
 {"reason":"build-finished","success":true}
 not json
-{"reason":"compiler-artifact","profile":{"test":true},"executable":"/t/x86_64-apple-darwin/debug/deps/it-2"}"#;
+{"reason":"compiler-artifact","manifest_path":"/r/src/app/Cargo.toml","target":{"kind":["test"]},"profile":{"test":true},"executable":"/r/target/t/debug/deps/it-2"}"#;
+        let a = artifacts(out);
         assert_eq!(
-            test_executables(out),
+            a.tests,
             [
-                PathBuf::from("/t/x86_64-apple-darwin/debug/deps/app-1"),
-                PathBuf::from("/t/x86_64-apple-darwin/debug/deps/it-2")
+                (
+                    PathBuf::from("/r/target/t/debug/deps/app-1"),
+                    PathBuf::from("/r/src/app")
+                ),
+                (
+                    PathBuf::from("/r/target/t/debug/deps/it-2"),
+                    PathBuf::from("/r/src/app")
+                )
             ]
         );
+        assert_eq!(a.bins, [PathBuf::from("/r/target/t/debug/app")]);
+        assert_eq!(
+            relative(Path::new("/r/target/t/x"), Path::new("/r/target"), "x").unwrap(),
+            "t/x"
+        );
+        assert!(relative(Path::new("/elsewhere/x"), Path::new("/r/target"), "x").is_err());
     }
 
     #[test]

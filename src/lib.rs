@@ -6,12 +6,14 @@
 //! for ONE row.
 
 pub mod build;
+pub mod bundle;
 pub mod driver;
 pub mod elf;
 pub mod macho;
 pub mod pe;
 pub mod project;
 pub mod shim;
+pub mod suite;
 pub mod table;
 pub mod tools;
 

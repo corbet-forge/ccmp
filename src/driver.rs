@@ -17,6 +17,10 @@ pub struct Request<'a> {
     pub manifest: PathBuf,
     /// The workspace root (cargo metadata), where rustc runs the linker.
     pub workspace_root: PathBuf,
+    /// A test build: the fixed root it runs below (`<root>/src` the project, `<root>/target` the target directory).
+    pub root: Option<PathBuf>,
+    /// A test build: the source files copied below `<root>/src`, relative to it.
+    pub sources: Vec<String>,
     pub selection: Selection,
     /// A cargo profile name: `release` (default), `dev`, or a custom one.
     pub profile: String,
@@ -404,6 +408,8 @@ mod tests {
             row,
             manifest: "/w/Cargo.toml".into(),
             workspace_root: "/w".into(),
+            root: None,
+            sources: Vec::new(),
             selection: Selection {
                 packages: vec!["app".into()],
                 bins: vec!["app".into()],

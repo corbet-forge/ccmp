@@ -156,3 +156,80 @@ fn freebsd_binaries_name_the_freebsd_loader() {
         "ELF machine 62 FreeBSD, interpreter /libexec/ld-elf.so.1"
     );
 }
+
+/// A test bundle built here for linux-x64 and run here, the host being that row's executor: the fixed root is
+/// recreated (a test reads a file through CARGO_MANIFEST_DIR, another drives the binary through
+/// CARGO_BIN_EXE_hello), the skip list leaves out a test that would fail, and without it the run is red.
+#[test]
+#[ignore = "needs the real tools (CCMP_TOOLS)"]
+fn a_test_bundle_runs_on_its_executor() {
+    let root = target_dir().join("xroot").join("bundle-linux-x64");
+    let out = target_dir().join("ccmp-bundle");
+    let built = ccmp(&[
+        "build",
+        "--row",
+        "linux-x64",
+        "--tests",
+        "--profile",
+        "dev",
+        "--root",
+        root.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let m: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("ccmp-linux-x64.json")).unwrap()).unwrap();
+    assert_eq!(m["files"][0]["path"], "tests-linux-x64.tar.gz");
+    assert!(m["files"][0]["check"]
+        .as_str()
+        .unwrap()
+        .starts_with("2 test executables, 1 binaries,"));
+    let bundle = out.join("tests-linux-x64.tar.gz");
+    let skip = out.join("skip.txt");
+    std::fs::write(
+        &skip,
+        "tests::left_out_by_the_skip_list # fails when it runs\n",
+    )
+    .unwrap();
+    let report = out.join("report.json");
+    let run = |with_skip: bool| {
+        let mut args = vec![
+            "test",
+            "--bundle",
+            bundle.to_str().unwrap(),
+            "--report",
+            report.to_str().unwrap(),
+        ];
+        if with_skip {
+            args.extend(["--skip", skip.to_str().unwrap()]);
+        }
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_ccmp"));
+        c.args(&args).env("HELLO_RUN_THE_SKIPPED", "1");
+        let o = c.output().unwrap();
+        let r: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        (o.status.success(), r)
+    };
+    let (ok, r) = run(true);
+    assert!(ok, "{r}");
+    assert_eq!(
+        (
+            r["passed"].as_u64(),
+            r["failed"].as_u64(),
+            r["filtered_out"].as_u64()
+        ),
+        (Some(3), Some(0), Some(1))
+    );
+    let (ok, r) = run(false);
+    assert!(!ok);
+    assert_eq!(r["failed"], 1);
+    assert!(
+        !root.join("src").exists(),
+        "the executor leaves nothing below the root"
+    );
+}

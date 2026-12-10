@@ -66,6 +66,12 @@ pub fn invoked_as_shim(argv0: &OsStr) -> bool {
 }
 
 /// Run as the shim: exec the real zig with the rewritten arguments. Returns only on failure.
+#[cfg(not(unix))]
+pub fn exec(_args: &[OsString]) -> Error {
+    fail(format!("{NAME} runs on a Unix build host only"))
+}
+
+#[cfg(unix)]
 pub fn exec(args: &[OsString]) -> Error {
     use std::os::unix::process::CommandExt;
     let Some(real) = std::env::var_os(ENV_REAL).filter(|r| !r.is_empty()) else {

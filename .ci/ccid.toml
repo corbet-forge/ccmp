@@ -15,3 +15,15 @@ runs_on = "linux"
 checks = ["test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
+
+# The executor side (`ccmp test`) runs on Windows: a cross compile of the crate for it, no Windows execution.
+[checks.windows-compile]
+kind = "commands"
+commands = [["cargo", "check", "--target", "x86_64-pc-windows-gnullvm", "--locked", "--all-targets"]]
+
+[jobs.windows-compile]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["windows-compile"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]

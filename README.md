@@ -9,7 +9,8 @@ own.
 
 ```text
 ccmp build --row macos-arm64            # build the workspace in the current directory for one row
-ccmp build --row windows-x64 --tests    # its test executables, for the executor of the row
+ccmp build --row windows-x64 --tests    # its test bundle, for the executor of the row
+ccmp test --bundle tests-windows-x64.tar.gz   # on that executor: run the bundle, write the report
 ccmp env --row macos-x64                # the variables a plain `cargo check --target` needs
 ccmp rows [--project DIR]               # the table, or the rows a repository declares, as JSON
 ccmp doctor                             # which drivers this host provides
@@ -83,8 +84,34 @@ A driver whose tools are missing refuses to build and says which one is missing;
 | File | Content |
 |---|---|
 | `<bin>-<row>[.exe]` | each binary of the selected packages |
-| `tests-<row>/` | with `--tests`: the test executables and `suite.json` (row, source root, test names, sha256 of each) |
+| `tests-<row>.tar.gz` | with `--tests`: the test bundle (below) |
 | `ccmp-<row>.json` | row, triple, driver, class, profile, every tool's version, sha256 and size and check of every file, seconds |
+
+## Test bundles
+
+A test executable embeds absolute paths of its build: its package directory (`CARGO_MANIFEST_DIR`, through which
+tests read their fixtures) and the binaries integration tests drive (`CARGO_BIN_EXE_<name>`). So a test build runs
+below one fixed root that the executor recreates:
+
+| Below the root | Content |
+|---|---|
+| `src/` | the tracked files of the workspace and of each `--source PATH` (relative to the Git top), copied from the working tree |
+| `target/` | the target directory of the build; on the build host it stays as the cache of the next build at the same root |
+
+The root is `--root DIR`, by default `/var/tmp/ccmp-<workspace>-<row>`. It must be a directory of the user that is
+not writable by group or others; a lock in it refuses a second ccmp on the same root, and a tree ccmp did not make is
+never written over. On Windows the same path resolves on the current drive.
+
+The bundle holds `suite.json` (row, triple, root, each test executable with the directory it runs in, the sha256 of
+every file) and the files below `src/` and `target/`. It is deterministic: entries in name order, owner 0, time 0,
+modes 0644 or 0755.
+
+`ccmp test --bundle FILE` runs on a host of the row's own system only. It unpacks the bundle at its root (each file
+checked against `suite.json`, links made last), runs every test executable in its package directory as `cargo test`
+does, and removes the tree afterwards. `--skip FILE` names tests to leave out (one exact name per line, `#` starts a
+comment), `--report FILE` writes the counts per executable, arguments after `--` go to every test executable. The
+exit status is 0 only when every executable passed and at least one test ran. Doc tests are not executables and are
+not part of a bundle.
 
 ## Tests
 

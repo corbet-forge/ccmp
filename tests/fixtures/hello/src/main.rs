@@ -28,4 +28,20 @@ mod tests {
     fn time_is_not_negative() {
         assert!(super::now() >= 0.0);
     }
+
+    /// Reads a file of the source tree through the path baked in at build time: holds only when the executor
+    /// recreated the tree at the root of the build.
+    #[test]
+    fn the_source_tree_is_where_it_was_built() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/greeting.txt");
+        assert_eq!(std::fs::read_to_string(p).unwrap(), "fixture data\n");
+        // cargo test runs in the package directory
+        assert!(std::path::Path::new("data/greeting.txt").is_file());
+    }
+
+    /// Left out by the skip list of ccmp's real-build test; fails if it runs.
+    #[test]
+    fn left_out_by_the_skip_list() {
+        assert!(std::env::var_os("HELLO_RUN_THE_SKIPPED").is_none());
+    }
 }
