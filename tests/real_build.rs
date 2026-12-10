@@ -132,3 +132,27 @@ fn a_test_build_leaves_the_test_executables_and_their_suite() {
     assert!(name.starts_with("hello-"));
     assert!(dir.join(name).is_file());
 }
+
+#[test]
+#[ignore = "needs the real tools (CCMP_TOOLS)"]
+fn windows_rows_import_system_libraries_only() {
+    for (row, machine) in [("windows-x64", "0x8664"), ("windows-arm64", "0xaa64")] {
+        let m = build(row);
+        let check = m["files"][0]["check"].as_str().unwrap().to_owned();
+        assert!(
+            check.starts_with(&format!("PE machine {machine},")),
+            "{row}: {check}"
+        );
+        assert_eq!(m["files"][0]["path"], format!("hello-{row}.exe"));
+    }
+}
+
+#[test]
+#[ignore = "needs the real tools (CCMP_TOOLS)"]
+fn freebsd_binaries_name_the_freebsd_loader() {
+    let m = build("freebsd-x64");
+    assert_eq!(
+        m["files"][0]["check"],
+        "ELF machine 62 FreeBSD, interpreter /libexec/ld-elf.so.1"
+    );
+}

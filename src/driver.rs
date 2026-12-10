@@ -4,7 +4,7 @@
 use crate::project::Selection;
 use crate::table::{Driver, Row};
 use crate::tools::Tools;
-use crate::{elf, fail, macho, shim, Result};
+use crate::{elf, fail, macho, pe, shim, Result};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,8 @@ pub struct Invocation {
     pub env: BTreeMap<String, OsString>,
     /// Directories put in front of PATH, first one first.
     pub path_prepend: Vec<PathBuf>,
+    /// Directories put at the end of PATH (tools whose unprefixed names must never shadow the host's).
+    pub path_append: Vec<PathBuf>,
     /// Test executables are read from cargo's JSON messages on stdout.
     pub json_messages: bool,
 }
@@ -51,12 +53,15 @@ pub fn profile_dir(profile: &str) -> &str {
 
 /// Which drivers this version of ccmp can build with.
 pub fn available(driver: Driver) -> bool {
-    matches!(driver, Driver::Cargo | Driver::Zigbuild | Driver::Apple)
+    matches!(
+        driver,
+        Driver::Cargo | Driver::Zigbuild | Driver::Apple | Driver::LlvmMingw | Driver::Pkgscross
+    )
 }
 
 pub fn not_yet(driver: Driver) -> crate::Error {
     fail(format!(
-        "the {driver} driver is not in this version of ccmp (available: cargo, zigbuild, apple)"
+        "the {driver} driver is not in this version of ccmp (available: cargo, zigbuild, apple, llvm-mingw, pkgscross)"
     ))
 }
 
@@ -70,6 +75,67 @@ fn glibc<'a>(req: &'a Request<'_>) -> Result<Option<&'a str>> {
         )));
     }
     Ok(crate_glibc.or(req.row.glibc.as_deref()))
+}
+
+/// The tool prefix of llvm-mingw for a gnullvm triple.
+fn mingw_prefix(triple: &str) -> Result<&'static str> {
+    match triple {
+        "x86_64-pc-windows-gnullvm" => Ok("x86_64-w64-mingw32"),
+        "aarch64-pc-windows-gnullvm" => Ok("aarch64-w64-mingw32"),
+        other => Err(fail(format!("{other} is not a gnullvm Windows target"))),
+    }
+}
+
+fn existing(p: PathBuf) -> Result<PathBuf> {
+    if p.exists() {
+        Ok(p)
+    } else {
+        Err(fail(format!("{} does not exist", p.display())))
+    }
+}
+
+/// The per-target compiler, archiver and linker variables of the drivers that run plain cargo with a cross
+/// toolchain (named per target, so a generic `CC` of the host never reaches the foreign target), and the
+/// directory of that toolchain's programs.
+fn cross_env(row: &Row, tools: &Tools) -> Result<(BTreeMap<String, String>, PathBuf)> {
+    let (bin, cc, cxx, ar) = match row.driver {
+        Driver::LlvmMingw => {
+            let bin = tools.path("llvm-mingw", "root")?.join("bin");
+            let p = mingw_prefix(&row.triple)?;
+            (
+                bin.clone(),
+                bin.join(format!("{p}-clang")),
+                bin.join(format!("{p}-clang++")),
+                bin.join(format!("{p}-ar")),
+            )
+        }
+        Driver::Pkgscross => {
+            let bin = tools.path("pkgscross", &row.triple)?.join("bin");
+            let t = &row.triple;
+            (
+                bin.clone(),
+                bin.join(format!("{t}-cc")),
+                bin.join(format!("{t}-c++")),
+                bin.join(format!("{t}-ar")),
+            )
+        }
+        other => {
+            return Err(fail(format!(
+                "the {other} driver has no cross toolchain variables"
+            )))
+        }
+    };
+    let u = row.triple_underscored();
+    let mut env = BTreeMap::new();
+    let cc = existing(cc)?.display().to_string();
+    env.insert(
+        format!("CARGO_TARGET_{}_LINKER", u.to_ascii_uppercase()),
+        cc.clone(),
+    );
+    env.insert(format!("CC_{u}"), cc);
+    env.insert(format!("CXX_{u}"), existing(cxx)?.display().to_string());
+    env.insert(format!("AR_{u}"), existing(ar)?.display().to_string());
+    Ok((env, bin))
 }
 
 /// The minimum macOS of a build: the crate's own, else the row's.
@@ -128,8 +194,18 @@ pub fn plan(req: &Request<'_>, tools: &Tools, scratch: &Path) -> Result<Invocati
         }
     }
     let mut path_prepend = Vec::new();
+    let mut path_append = Vec::new();
     let args = match row.driver {
         Driver::Cargo => cargo_args("build", &row.triple, req),
+        Driver::LlvmMingw | Driver::Pkgscross => {
+            let (vars, bin) = cross_env(row, tools)?;
+            for (k, v) in vars {
+                env.insert(k, v.into());
+            }
+            // last on PATH: llvm-mingw's unprefixed clang and lld must never shadow the host toolchain
+            path_append.push(bin);
+            cargo_args("build", &row.triple, req)
+        }
         Driver::Zigbuild => {
             let target = match glibc(req)? {
                 Some(g) => format!("{}.{g}", row.triple),
@@ -169,6 +245,7 @@ pub fn plan(req: &Request<'_>, tools: &Tools, scratch: &Path) -> Result<Invocati
         args,
         env,
         path_prepend,
+        path_append,
         json_messages: req.tests,
     })
 }
@@ -184,6 +261,7 @@ pub fn exports(row: &Row, tools: &Tools) -> Result<BTreeMap<String, String>> {
                 env.insert("MACOSX_DEPLOYMENT_TARGET".into(), min.clone());
             }
         }
+        Driver::LlvmMingw | Driver::Pkgscross => env = cross_env(row, tools)?.0,
         Driver::Zigbuild => {
             return Err(fail(format!(
                 "row {} links through cargo-zigbuild, which plain cargo cannot do: use `ccmp build --row {}` (a `cargo check --target {}` needs no variable)",
@@ -204,7 +282,60 @@ fn parent(p: &Path) -> Result<PathBuf> {
 /// Check one produced file against its row. Returns a short description for the manifest.
 pub fn check_output(row: &Row, min_macos: Option<&str>, bytes: &[u8]) -> Result<String> {
     match row.driver {
-        Driver::Zigbuild | Driver::Pkgscross | Driver::Ndk => {
+        Driver::Pkgscross => {
+            let h = elf::header(bytes)?;
+            let want = elf::machine_of_triple(&row.triple)
+                .ok_or_else(|| fail(format!("no ELF machine is known for {}", row.triple)))?;
+            if h.machine != want || h.osabi != 9 {
+                return Err(fail(format!(
+                    "the file is ELF machine {} OSABI {}, row {} wants machine {want} OSABI 9 (FreeBSD)",
+                    h.machine, h.osabi, row.id
+                )));
+            }
+            let interp = elf::interpreter(bytes)?;
+            let loader = elf::loader_of_triple(&row.triple);
+            if interp.is_some() && interp.as_deref() != loader {
+                return Err(fail(format!(
+                    "the program interpreter is {interp:?}, row {} wants {loader:?}",
+                    row.id
+                )));
+            }
+            Ok(format!(
+                "ELF machine {} FreeBSD, interpreter {}",
+                h.machine,
+                interp.as_deref().unwrap_or("none (static)")
+            ))
+        }
+        Driver::LlvmMingw => {
+            let img = pe::read(bytes)?;
+            let want = pe::machine_of_triple(&row.triple)
+                .ok_or_else(|| fail(format!("no PE machine is known for {}", row.triple)))?;
+            if img.machine != want {
+                return Err(fail(format!(
+                    "the file is PE machine {:#x}, row {} wants {want:#x}",
+                    img.machine, row.id
+                )));
+            }
+            if img.imports.is_empty() {
+                return Err(fail("no import table was read from the file"));
+            }
+            let runtime: Vec<&String> = img
+                .imports
+                .iter()
+                .filter(|d| pe::is_mingw_runtime(d))
+                .collect();
+            if !runtime.is_empty() {
+                return Err(fail(format!(
+                    "the file imports a mingw runtime DLL that a clean Windows does not have: {runtime:?}"
+                )));
+            }
+            Ok(format!(
+                "PE machine {:#x}, {} system imports",
+                img.machine,
+                img.imports.len()
+            ))
+        }
+        Driver::Zigbuild | Driver::Ndk => {
             let h = elf::header(bytes)?;
             let want = elf::machine_of_triple(&row.triple)
                 .ok_or_else(|| fail(format!("no ELF machine is known for {}", row.triple)))?;
@@ -391,12 +522,93 @@ mod tests {
         assert_eq!(profile_dir("dev"), "debug");
         assert_eq!(profile_dir("dist"), "dist");
         let e = plan(
-            &req(t.row("windows-x64").unwrap(), Settings::default(), false),
+            &req(t.row("android-x64").unwrap(), Settings::default(), false),
             &tools(),
             Path::new("/s"),
         )
         .unwrap_err();
         assert!(e.to_string().contains("not in this version"));
+    }
+
+    /// A tools file whose cross toolchains are empty files in a fresh directory.
+    fn cross_tools() -> (Tools, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "ccmp-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mingw = root.join("llvm-mingw/bin");
+        let bsd = root.join("freebsd-cc/bin");
+        std::fs::create_dir_all(&mingw).unwrap();
+        std::fs::create_dir_all(&bsd).unwrap();
+        for p in ["x86_64-w64-mingw32", "aarch64-w64-mingw32"] {
+            for t in ["clang", "clang++", "ar"] {
+                std::fs::write(mingw.join(format!("{p}-{t}")), "").unwrap();
+            }
+        }
+        for t in ["cc", "c++", "ar"] {
+            std::fs::write(bsd.join(format!("x86_64-unknown-freebsd-{t}")), "").unwrap();
+        }
+        let json = format!(
+            r#"{{"schema": 1, "drivers": {{"llvm-mingw": {{"root": "{}"}}, "pkgscross": {{"x86_64-unknown-freebsd": "{}"}}}}}}"#,
+            root.join("llvm-mingw").display(),
+            root.join("freebsd-cc").display()
+        );
+        (Tools::parse(&json).unwrap(), root)
+    }
+
+    #[test]
+    fn llvm_mingw_names_every_tool_per_target_and_appends_its_bin() {
+        let t = Table::builtin();
+        let (tools, root) = cross_tools();
+        let inv = plan(
+            &req(t.row("windows-arm64").unwrap(), Settings::default(), false),
+            &tools,
+            Path::new("/s"),
+        )
+        .unwrap();
+        let bin = root.join("llvm-mingw/bin");
+        assert_eq!(
+            inv.env["CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER"],
+            bin.join("aarch64-w64-mingw32-clang").into_os_string()
+        );
+        assert_eq!(
+            inv.env["CC_aarch64_pc_windows_gnullvm"],
+            bin.join("aarch64-w64-mingw32-clang").into_os_string()
+        );
+        assert_eq!(
+            inv.env["CXX_aarch64_pc_windows_gnullvm"],
+            bin.join("aarch64-w64-mingw32-clang++").into_os_string()
+        );
+        assert_eq!(
+            inv.env["AR_aarch64_pc_windows_gnullvm"],
+            bin.join("aarch64-w64-mingw32-ar").into_os_string()
+        );
+        assert!(!inv.env.contains_key("CC"));
+        assert_eq!(inv.path_append, [bin]);
+        assert!(inv.path_prepend.is_empty());
+        assert_eq!(strings(&inv.args)[0], "build");
+        let e = exports(t.row("windows-x64").unwrap(), &tools).unwrap();
+        assert_eq!(e.len(), 4);
+        assert!(e.contains_key("CC_x86_64_pc_windows_gnullvm"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pkgscross_points_cargo_and_cc_at_the_cross_compiler() {
+        let t = Table::builtin();
+        let (tools, root) = cross_tools();
+        let e = exports(t.row("freebsd-x64").unwrap(), &tools).unwrap();
+        let bin = root.join("freebsd-cc/bin");
+        assert_eq!(
+            e["CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER"],
+            bin.join("x86_64-unknown-freebsd-cc").display().to_string()
+        );
+        assert_eq!(
+            e["AR_x86_64_unknown_freebsd"],
+            bin.join("x86_64-unknown-freebsd-ar").display().to_string()
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -440,5 +652,44 @@ mod tests {
         assert!(check_output(mac, Some("11.0"), &x86).is_err());
         assert!(check_output(t.row("web-wasm32").unwrap(), None, b"\0asm\x01\0\0\0").is_ok());
         assert!(check_output(t.row("web-wasm32").unwrap(), None, b"\x7fELF").is_err());
+        let win = t.row("windows-x64").unwrap();
+        assert!(check_output(
+            win,
+            None,
+            &pe::tests::image(pe::MACHINE_AMD64, &["KERNEL32.dll"])
+        )
+        .is_ok());
+        let e = check_output(
+            win,
+            None,
+            &pe::tests::image(pe::MACHINE_AMD64, &["KERNEL32.dll", "libunwind.dll"]),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("mingw runtime"), "{e}");
+        assert!(check_output(
+            win,
+            None,
+            &pe::tests::image(pe::MACHINE_ARM64, &["KERNEL32.dll"])
+        )
+        .is_err());
+        let bsd = t.row("freebsd-x64").unwrap();
+        assert!(check_output(
+            bsd,
+            None,
+            &elf::tests::with_interp(elf::EM_X86_64, 9, "/libexec/ld-elf.so.1")
+        )
+        .is_ok());
+        assert!(check_output(
+            bsd,
+            None,
+            &elf::tests::with_interp(elf::EM_X86_64, 9, "/nix/store/x/ld-elf.so.1")
+        )
+        .is_err());
+        assert!(check_output(
+            bsd,
+            None,
+            &elf::tests::with_interp(elf::EM_X86_64, 0, "/libexec/ld-elf.so.1")
+        )
+        .is_err());
     }
 }

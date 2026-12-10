@@ -184,6 +184,20 @@ fn finish(row: &Row, req: &Request<'_>, tools: &Tools, src: &Path, dst: &Path) -
             let _ = std::fs::remove_file(&unsigned);
             signed?;
         }
+        Driver::Pkgscross => {
+            // the cross linker writes the build host's loader path; the binary runs with the target's own
+            let mut bytes =
+                std::fs::read(src).map_err(|e| fail(format!("{}: {e}", src.display())))?;
+            if let (Some(_), Some(loader)) = (
+                crate::elf::interpreter(&bytes)?,
+                crate::elf::loader_of_triple(&row.triple),
+            ) {
+                crate::elf::set_interpreter(&mut bytes, loader)?;
+            }
+            std::fs::write(dst, &bytes)?;
+            // the mode of cargo's output (an executable)
+            std::fs::set_permissions(dst, std::fs::metadata(src)?.permissions())?;
+        }
         _ => {
             std::fs::copy(src, dst)
                 .map_err(|e| fail(format!("{} -> {}: {e}", src.display(), dst.display())))?;
@@ -224,6 +238,10 @@ pub fn run(
         path.push(":");
     }
     path.push(std::env::var_os("PATH").unwrap_or_default());
+    for p in &inv.path_append {
+        path.push(":");
+        path.push(p.as_os_str());
+    }
 
     let mut cmd = Command::new(&inv.program);
     // cargo runs in the scratch directory: a relative CARGO_TARGET_DIR would land there, so the target directory

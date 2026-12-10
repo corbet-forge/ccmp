@@ -7,7 +7,9 @@
 //! { "schema": 1,
 //!   "drivers": {
 //!     "zigbuild": { "zig": "/…/bin/zig", "cargo-zigbuild": "/…/bin/cargo-zigbuild" },
-//!     "apple":    { "sdk": "/…/MacOSX.sdk", "sdk-version": "14.4", "rcodesign": "/…/bin/rcodesign" } } }
+//!     "apple":    { "sdk": "/…/MacOSX.sdk", "sdk-version": "14.4", "rcodesign": "/…/bin/rcodesign" },
+//!     "llvm-mingw": { "root": "/…/llvm-mingw" },
+//!     "pkgscross": { "x86_64-unknown-freebsd": "/…/x86_64-unknown-freebsd-clang-wrapper" } } }
 //! ```
 
 use crate::table::Driver;

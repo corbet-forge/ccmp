@@ -42,8 +42,8 @@ A further test class is one more `[class.<name>]` entry and the rows that name i
 | `cargo` | WebAssembly | `cargo build --target` | yes |
 | `zigbuild` | Linux (gnu, musl) | `cargo zigbuild`, the glibc baseline in the target (`<triple>.<glibc>`); checks the ELF machine | yes |
 | `apple` | macOS | `cargo zigbuild` against a macOS SDK through an argument shim (export lists, the minimum macOS in the zig triple, header padding for the signature), a content-derived LC_UUID, an ad-hoc signature; checks architecture and minimum macOS of the slice | yes |
-| `llvm-mingw` | Windows (gnullvm) | plain cargo with the llvm-mingw clang, lld and mingw-w64 runtime; refuses an import of a mingw runtime DLL | not yet |
-| `pkgscross` | FreeBSD | plain cargo with a nixpkgs cross compiler; the program interpreter set to the target's loader | not yet |
+| `llvm-mingw` | Windows (gnullvm) | plain cargo with the llvm-mingw clang, lld and mingw-w64 runtime (its programs last on PATH); checks the PE machine and refuses an import of a mingw runtime DLL | yes |
+| `pkgscross` | FreeBSD | plain cargo with a nixpkgs cross compiler; the program interpreter set to the target's loader (`/libexec/ld-elf.so.1`); checks machine, OSABI and interpreter | yes |
 | `ndk` | Android | `cargo ndk` with the Android NDK | not yet |
 | `xwin` | Windows (MSVC) | `cargo xwin` (exception rows) | not yet |
 
@@ -69,7 +69,9 @@ ccmp contains no tool path. The deployment that installs it writes one JSON file
 { "schema": 1,
   "drivers": {
     "zigbuild": { "zig": "/…/bin/zig", "cargo-zigbuild": "/…/bin/cargo-zigbuild" },
-    "apple": { "sdk": "/…/MacOSX.sdk", "sdk-version": "14.4", "rcodesign": "/…/bin/rcodesign" } } }
+    "apple": { "sdk": "/…/MacOSX.sdk", "sdk-version": "14.4", "rcodesign": "/…/bin/rcodesign" },
+    "llvm-mingw": { "root": "/…/llvm-mingw" },
+    "pkgscross": { "x86_64-unknown-freebsd": "/…/x86_64-unknown-freebsd-clang-wrapper" } } }
 ```
 
 A driver whose tools are missing refuses to build and says which one is missing; `ccmp doctor` lists them.
