@@ -1,0 +1,11 @@
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: the fixture is built by the real-build test, never as part of ccmp.
+[workspace]
+
+[package.metadata.ccmp.env.aarch64-apple-darwin]
+HELLO_VARIANT = "arm64"

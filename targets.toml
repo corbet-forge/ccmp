@@ -1,0 +1,124 @@
+# The target table: one row per target a project is built for.
+#
+# A row says how a target is built (the driver) and whether and where what was built is executed (the test
+# class and the executor role). Every row is built on a Linux x86_64 host. A project declares only the ids of
+# the rows it supports; everything else about a target lives here, once.
+#
+# Row ids: <os>-<arch>[-<abi>], lowercase. They are the platform ids a release catalog uses. `aliases` lists
+# older spellings that are still accepted while a consumer uses them; each one is removed when its last user is.
+#
+# Keys of a row:
+#   triple     the Rust target triple (unique)
+#   driver     cargo | zigbuild | apple | llvm-mingw | pkgscross | ndk | xwin
+#   test       a class of [class]
+#   executor   the role that executes the row's tests; required exactly when the class executes
+#   aliases    older ids (optional)
+#   glibc      zigbuild on *-linux-gnu: the glibc baseline the binary links against
+#   min-macos  apple: the minimum macOS written into and checked on every Mach-O slice
+#   api        ndk: the Android platform level
+schema = 1
+
+# The test classes. `tested` marks a class whose run makes a row "tested" in a release receipt; every other
+# class leaves it "built". `executes` marks a class that runs something on the row's executor. A further class
+# is one more entry here and the rows that name it.
+[class.native]
+tested = true
+executes = true
+
+[class.none]
+tested = false
+executes = false
+
+# ---- Linux ----
+
+[row.linux-x64]
+triple = "x86_64-unknown-linux-gnu"
+driver = "zigbuild"
+glibc = "2.39"
+test = "native"
+executor = "linux"
+aliases = ["linux-x86_64"]
+
+[row.linux-x64-musl]
+triple = "x86_64-unknown-linux-musl"
+driver = "zigbuild"
+test = "native"
+executor = "linux"
+
+[row.linux-arm64]
+triple = "aarch64-unknown-linux-gnu"
+driver = "zigbuild"
+glibc = "2.39"
+test = "none"
+aliases = ["linux-aarch64"]
+
+# ---- macOS ----
+
+[row.macos-x64]
+triple = "x86_64-apple-darwin"
+driver = "apple"
+min-macos = "11.0"
+test = "native"
+executor = "macos"
+aliases = ["macos-x86_64"]
+
+[row.macos-arm64]
+triple = "aarch64-apple-darwin"
+driver = "apple"
+min-macos = "11.0"
+test = "none"
+
+# ---- Windows ----
+
+[row.windows-x64]
+triple = "x86_64-pc-windows-gnullvm"
+driver = "llvm-mingw"
+test = "native"
+executor = "windows"
+aliases = ["windows-x86_64"]
+
+[row.windows-arm64]
+triple = "aarch64-pc-windows-gnullvm"
+driver = "llvm-mingw"
+test = "none"
+
+# The MSVC ABI: an exception row for a product that needs that ABI; every other Windows build is gnullvm.
+[row.windows-x64-msvc]
+triple = "x86_64-pc-windows-msvc"
+driver = "xwin"
+test = "none"
+
+# ---- FreeBSD ----
+
+[row.freebsd-x64]
+triple = "x86_64-unknown-freebsd"
+driver = "pkgscross"
+test = "native"
+executor = "freebsd"
+
+# ---- Android ----
+
+[row.android-x64]
+triple = "x86_64-linux-android"
+driver = "ndk"
+test = "native"
+executor = "android"
+
+[row.android-arm64]
+triple = "aarch64-linux-android"
+driver = "ndk"
+test = "none"
+
+# ---- WebAssembly ----
+
+[row.web-wasm32]
+triple = "wasm32-unknown-unknown"
+driver = "cargo"
+test = "native"
+executor = "linux"
+
+[row.wasi-wasm32]
+triple = "wasm32-wasip1"
+driver = "cargo"
+test = "native"
+executor = "linux"

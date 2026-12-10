@@ -1,0 +1,17 @@
+schema = 1
+project = "ccmp"
+
+[render]
+render_schema = 3
+
+# Formatting, Clippy with warnings denied and the unit tests. The real builds (tests/real_build.rs) need the
+# tools file of a host with the drivers and run by hand.
+[checks.test]
+kind = "cargo"
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]

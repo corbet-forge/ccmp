@@ -1,0 +1,450 @@
+//! `ccmp build`: run a driver's invocation, collect and check what it produced, and write the manifest.
+//!
+//! The output directory receives `<bin>-<row>[.exe]` for a binary build, or `tests-<row>/` (the test executables
+//! and `suite.json`) for a test build, and `ccmp-<row>.json`: the row, the tools and their identities, and the
+//! sha256 and size of every file.
+
+use crate::driver::{self, Request};
+use crate::table::{Driver, Row};
+use crate::tools::Tools;
+use crate::{fail, shim, Result};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct File {
+    pub path: String,
+    pub kind: &'static str,
+    pub sha256: String,
+    pub bytes: u64,
+    pub check: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Manifest {
+    pub schema: u32,
+    pub row: String,
+    pub triple: String,
+    pub driver: Driver,
+    pub test: String,
+    pub tested_class: bool,
+    pub profile: String,
+    pub tools: BTreeMap<String, String>,
+    pub files: Vec<File>,
+    pub seconds: f64,
+}
+
+/// The working directory of one build, removed when the build ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Scratch> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ccmp-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| fail(format!("{}: {e}", dir.display())))?;
+        Ok(Scratch(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The first line a tool prints about its version, or why there is none.
+fn identity(program: &Path, args: &[&str]) -> String {
+    match Command::new(program).args(args).output() {
+        Ok(o) => {
+            let text = if o.stdout.is_empty() {
+                o.stderr
+            } else {
+                o.stdout
+            };
+            String::from_utf8_lossy(&text)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        }
+        Err(e) => format!("unavailable: {e}"),
+    }
+}
+
+/// zig keeps every object file of a link open: a crate with hundreds of codegen units fails at the usual soft limit
+/// of 1024 descriptors. The soft limit goes to the hard one; cargo and zig inherit it.
+fn raise_fd_limit() {
+    use rustix::process::{getrlimit, setrlimit, Resource};
+    let mut limit = getrlimit(Resource::Nofile);
+    if limit.current < limit.maximum {
+        limit.current = limit.maximum;
+        let _ = setrlimit(Resource::Nofile, limit);
+    }
+}
+
+/// The object files (`*.o`) directly in a directory.
+fn objects_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".o"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The test executables of cargo's JSON messages (`compiler-artifact` of a test profile with an executable).
+pub fn test_executables(stdout: &[u8]) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| m["reason"] == "compiler-artifact" && m["profile"]["test"] == true)
+        .filter_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Sign `src` ad hoc into `dst` with rcodesign, the identifier being `dst`'s file name (rcodesign otherwise takes
+/// the temporary input's name, and two builds of the same inputs would differ).
+fn sign_adhoc(rcodesign: &Path, src: &Path, dst: &Path) -> Result<()> {
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // quiet unless it fails: rcodesign reports every step on stderr
+    let signed = Command::new(rcodesign)
+        .args(["sign", "--binary-identifier", &name])
+        .arg(src)
+        .arg(dst)
+        .output()
+        .map_err(|e| fail(format!("cannot run {}: {e}", rcodesign.display())))?;
+    if !signed.status.success() {
+        return Err(fail(format!(
+            "rcodesign sign {} failed ({}): {}",
+            dst.display(),
+            signed.status,
+            String::from_utf8_lossy(&signed.stderr).trim()
+        )));
+    }
+    let info = Command::new(rcodesign)
+        .arg("print-signature-info")
+        .arg(dst)
+        .output()
+        .map_err(|e| fail(format!("cannot run {}: {e}", rcodesign.display())))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&info.stdout),
+        String::from_utf8_lossy(&info.stderr)
+    );
+    if !text.to_ascii_uppercase().contains("ADHOC") {
+        return Err(fail(format!(
+            "{}: no ad-hoc signature after rcodesign sign",
+            dst.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Bring one produced file to `dst`, with the driver's finishing step and its check.
+fn finish(row: &Row, req: &Request<'_>, tools: &Tools, src: &Path, dst: &Path) -> Result<String> {
+    let min = driver::min_macos(req);
+    if let Some(dir) = dst.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match row.driver {
+        Driver::Apple => {
+            let mut bytes =
+                std::fs::read(src).map_err(|e| fail(format!("{}: {e}", src.display())))?;
+            crate::macho::normalize_uuid(&mut bytes)?;
+            let unsigned = dst.with_extension("unsigned");
+            std::fs::write(&unsigned, &bytes)?;
+            let signed = sign_adhoc(&tools.path("apple", "rcodesign")?, &unsigned, dst);
+            let _ = std::fs::remove_file(&unsigned);
+            signed?;
+        }
+        _ => {
+            std::fs::copy(src, dst)
+                .map_err(|e| fail(format!("{} -> {}: {e}", src.display(), dst.display())))?;
+        }
+    }
+    let bytes = std::fs::read(dst)?;
+    driver::check_output(row, min, &bytes).map_err(|e| fail(format!("{}: {e}", dst.display())))
+}
+
+/// Run one build into `out`.
+pub fn run(
+    req: &Request<'_>,
+    tools: &Tools,
+    table_class_tested: bool,
+    target_dir: &Path,
+    out: &Path,
+) -> Result<Manifest> {
+    let row = req.row;
+    if !driver::available(row.driver) {
+        return Err(driver::not_yet(row.driver));
+    }
+    tools.check(row.driver)?;
+    let started = Instant::now();
+    let scratch = Scratch::new()?;
+    if row.driver == Driver::Apple {
+        let exe =
+            std::env::current_exe().map_err(|e| fail(format!("cannot find this program: {e}")))?;
+        std::os::unix::fs::symlink(&exe, scratch.0.join(shim::NAME))?;
+        raise_fd_limit();
+    }
+    let inv = driver::plan(req, tools, &scratch.0)?;
+    // rustc runs the linker in the workspace root whatever the working directory: zig leaves an object file
+    // (`a.o`) there when no output is named. What is new after the build is removed and named.
+    let objects_before = objects_in(&req.workspace_root);
+    let mut path: OsString = OsString::new();
+    for p in &inv.path_prepend {
+        path.push(p.as_os_str());
+        path.push(":");
+    }
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+
+    let mut cmd = Command::new(&inv.program);
+    // cargo runs in the scratch directory: a relative CARGO_TARGET_DIR would land there, so the target directory
+    // cargo metadata resolved (absolute) is passed on
+    cmd.args(&inv.args)
+        .envs(&inv.env)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env("PATH", &path)
+        .current_dir(&scratch.0);
+    eprintln!(
+        "ccmp: {} {} (row {}, driver {})",
+        inv.program.to_string_lossy(),
+        inv.args
+            .iter()
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" "),
+        row.id,
+        row.driver
+    );
+    let stdout = if inv.json_messages {
+        let o = cmd
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|e| fail(format!("cannot run cargo: {e}")))?;
+        if !o.status.success() {
+            return Err(fail(format!(
+                "the build of row {} failed ({})",
+                row.id, o.status
+            )));
+        }
+        o.stdout
+    } else {
+        let st = cmd
+            .status()
+            .map_err(|e| fail(format!("cannot run cargo: {e}")))?;
+        if !st.success() {
+            return Err(fail(format!("the build of row {} failed ({st})", row.id)));
+        }
+        Vec::new()
+    };
+    let new_objects: Vec<String> = objects_in(&req.workspace_root)
+        .into_iter()
+        .filter(|o| !objects_before.contains(o))
+        .collect();
+    for o in &new_objects {
+        let _ = std::fs::remove_file(req.workspace_root.join(o));
+    }
+    if !new_objects.is_empty() {
+        eprintln!(
+            "ccmp: removed what the linker left in the workspace root: {}",
+            new_objects.join(" ")
+        );
+    }
+    // the same probes write into the working directory: the scratch directory, never the checkout
+    let strays: Vec<String> = std::fs::read_dir(&scratch.0)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != shim::NAME)
+        .collect();
+    if !strays.is_empty() {
+        eprintln!(
+            "ccmp: the build left files in its working directory (kept out of the checkout): {}",
+            strays.join(" ")
+        );
+    }
+
+    std::fs::create_dir_all(out)?;
+    let mut files = Vec::new();
+    if req.tests {
+        let exes = test_executables(&stdout);
+        if exes.is_empty() {
+            return Err(fail(format!(
+                "the test build of row {} produced no test executable",
+                row.id
+            )));
+        }
+        let dir = out.join(format!("tests-{}", row.id));
+        let mut tests = Vec::new();
+        let mut sums = BTreeMap::new();
+        for exe in &exes {
+            let name = exe
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let dst = dir.join(&name);
+            let check = finish(row, req, tools, exe, &dst)?;
+            let bytes = std::fs::read(&dst)?;
+            let sum = sha256_hex(&bytes);
+            sums.insert(name.clone(), sum.clone());
+            tests.push(name.clone());
+            files.push(File {
+                path: format!("tests-{}/{name}", row.id),
+                kind: "test",
+                sha256: sum,
+                bytes: bytes.len() as u64,
+                check,
+            });
+        }
+        let suite = serde_json::json!({
+            "schema": 1,
+            "row": row.id,
+            "triple": row.triple,
+            "src": req.manifest.parent().map(|p| p.display().to_string()),
+            "tests": tests,
+            "files": sums,
+        });
+        std::fs::write(
+            dir.join("suite.json"),
+            serde_json::to_string_pretty(&suite).unwrap_or_default() + "\n",
+        )?;
+    } else {
+        if req.selection.bins.is_empty() {
+            return Err(fail("the selected packages have no binary to build"));
+        }
+        let built = target_dir
+            .join(&row.triple)
+            .join(driver::profile_dir(&req.profile));
+        for bin in &req.selection.bins {
+            let name = format!("{bin}{}", row.exe_suffix());
+            let src = built.join(&name);
+            let out_name = format!("{bin}-{}{}", row.id, row.exe_suffix());
+            let dst = out.join(&out_name);
+            let check = finish(row, req, tools, &src, &dst)?;
+            let bytes = std::fs::read(&dst)?;
+            files.push(File {
+                path: out_name,
+                kind: "bin",
+                sha256: sha256_hex(&bytes),
+                bytes: bytes.len() as u64,
+                check,
+            });
+        }
+    }
+
+    let mut ids = BTreeMap::new();
+    ids.insert(
+        "rustc".to_owned(),
+        identity(Path::new("rustc"), &["--version"]),
+    );
+    ids.insert(
+        "cargo".to_owned(),
+        identity(Path::new("cargo"), &["--version"]),
+    );
+    if matches!(row.driver, Driver::Zigbuild | Driver::Apple) {
+        ids.insert(
+            "zig".to_owned(),
+            identity(&tools.path("zigbuild", "zig")?, &["version"]),
+        );
+        ids.insert(
+            "cargo-zigbuild".to_owned(),
+            identity(&tools.path("zigbuild", "cargo-zigbuild")?, &["--version"]),
+        );
+    }
+    if row.driver == Driver::Apple {
+        ids.insert(
+            "macos-sdk".to_owned(),
+            tools.value("apple", "sdk-version")?.to_owned(),
+        );
+        ids.insert(
+            "rcodesign".to_owned(),
+            identity(&tools.path("apple", "rcodesign")?, &["--version"]),
+        );
+    }
+    if let Some(g) = req
+        .selection
+        .settings
+        .glibc
+        .as_deref()
+        .or(row.glibc.as_deref())
+    {
+        if row.driver == Driver::Zigbuild {
+            ids.insert("glibc".to_owned(), g.to_owned());
+        }
+    }
+    let manifest = Manifest {
+        schema: 1,
+        row: row.id.clone(),
+        triple: row.triple.clone(),
+        driver: row.driver,
+        test: row.test.clone(),
+        tested_class: table_class_tested,
+        profile: req.profile.clone(),
+        tools: ids,
+        files,
+        seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+    };
+    let path = out.join(format!("ccmp-{}.json", row.id));
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n",
+    )?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_executables_come_from_cargo_messages() {
+        let out = br#"{"reason":"compiler-artifact","profile":{"test":true},"executable":"/t/x86_64-apple-darwin/debug/deps/app-1"}
+{"reason":"compiler-artifact","profile":{"test":false},"executable":"/t/x86_64-apple-darwin/debug/app"}
+{"reason":"compiler-artifact","profile":{"test":true},"executable":null}
+{"reason":"build-finished","success":true}
+not json
+{"reason":"compiler-artifact","profile":{"test":true},"executable":"/t/x86_64-apple-darwin/debug/deps/it-2"}"#;
+        assert_eq!(
+            test_executables(out),
+            [
+                PathBuf::from("/t/x86_64-apple-darwin/debug/deps/app-1"),
+                PathBuf::from("/t/x86_64-apple-darwin/debug/deps/it-2")
+            ]
+        );
+    }
+
+    #[test]
+    fn sha256_is_lowercase_hex() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+}
