@@ -42,6 +42,8 @@ pub struct Invocation {
     pub path_prepend: Vec<PathBuf>,
     /// Directories put at the end of PATH (tools whose unprefixed names must never shadow the host's).
     pub path_append: Vec<PathBuf>,
+    /// The working directory, when the tool needs one in the workspace (else a scratch directory).
+    pub cwd: Option<PathBuf>,
     /// Test executables are read from cargo's JSON messages on stdout.
     pub json_messages: bool,
 }
@@ -53,20 +55,6 @@ pub fn profile_dir(profile: &str) -> &str {
         "release" | "bench" => "release",
         other => other,
     }
-}
-
-/// Which drivers this version of ccmp can build with.
-pub fn available(driver: Driver) -> bool {
-    matches!(
-        driver,
-        Driver::Cargo | Driver::Zigbuild | Driver::Apple | Driver::LlvmMingw | Driver::Pkgscross
-    )
-}
-
-pub fn not_yet(driver: Driver) -> crate::Error {
-    fail(format!(
-        "the {driver} driver is not in this version of ccmp (available: cargo, zigbuild, apple, llvm-mingw, pkgscross)"
-    ))
 }
 
 /// The glibc baseline of a build: the crate's own (lower) one, else the row's.
@@ -123,6 +111,21 @@ fn cross_env(row: &Row, tools: &Tools) -> Result<(BTreeMap<String, String>, Path
                 bin.join(format!("{t}-ar")),
             )
         }
+        Driver::Ndk => {
+            let bin = tools
+                .path("ndk", "home")?
+                .join("toolchains/llvm/prebuilt/linux-x86_64/bin");
+            let api = row
+                .api
+                .ok_or_else(|| fail(format!("row {} has no api", row.id)))?;
+            let clang = format!("{}{api}-clang", row.triple);
+            (
+                bin.clone(),
+                bin.join(&clang),
+                bin.join(format!("{clang}++")),
+                bin.join("llvm-ar"),
+            )
+        }
         other => {
             return Err(fail(format!(
                 "the {other} driver has no cross toolchain variables"
@@ -140,6 +143,65 @@ fn cross_env(row: &Row, tools: &Tools) -> Result<(BTreeMap<String, String>, Path
     env.insert(format!("CXX_{u}"), existing(cxx)?.display().to_string());
     env.insert(format!("AR_{u}"), existing(ar)?.display().to_string());
     Ok((env, bin))
+}
+
+/// The compiler, archiver, linker and the include and library paths of the MSVC ABI, from a splat of the Microsoft
+/// CRT and Windows SDK (the layout `xwin splat` writes: `crt/`, `sdk/`) and an LLVM with clang-cl, lld-link and
+/// llvm-lib. Read only: nothing is downloaded or written at build time.
+fn msvc_env(row: &Row, tools: &Tools) -> Result<BTreeMap<String, String>> {
+    let sdk = tools.path("xwin", "sdk")?;
+    let llvm = tools.path("xwin", "llvm")?;
+    let arch = row.arch();
+    let dir = |p: &str| existing(sdk.join(p)).map(|p| p.display().to_string());
+    let includes = [
+        dir("crt/include")?,
+        dir("sdk/include/ucrt")?,
+        dir("sdk/include/um")?,
+        dir("sdk/include/shared")?,
+        dir("sdk/include/winrt")?,
+    ];
+    let libs = [
+        dir(&format!("crt/lib/{arch}"))?,
+        dir(&format!("sdk/lib/um/{arch}"))?,
+        dir(&format!("sdk/lib/ucrt/{arch}"))?,
+    ];
+    let clang_cl = existing(llvm.join("clang-cl"))?.display().to_string();
+    let u = row.triple_underscored();
+    let mut cflags = format!(
+        "--target={} -Wno-unused-command-line-argument -fuse-ld=lld-link",
+        row.triple
+    );
+    for i in &includes {
+        cflags.push_str(&format!(" /imsvc {i}"));
+    }
+    let mut rustflags = "-C linker-flavor=lld-link".to_owned();
+    for l in &libs {
+        rustflags.push_str(&format!(" -Lnative={l}"));
+    }
+    let mut env = BTreeMap::new();
+    let upper = u.to_ascii_uppercase();
+    env.insert(
+        format!("CARGO_TARGET_{upper}_LINKER"),
+        existing(llvm.join("lld-link"))?.display().to_string(),
+    );
+    env.insert(format!("CARGO_TARGET_{upper}_RUSTFLAGS"), rustflags);
+    env.insert(format!("CC_{u}"), clang_cl.clone());
+    env.insert(format!("CXX_{u}"), clang_cl);
+    env.insert(
+        format!("AR_{u}"),
+        existing(llvm.join("llvm-lib"))?.display().to_string(),
+    );
+    env.insert(format!("CXXFLAGS_{u}"), format!("{cflags} /EHsc"));
+    env.insert(format!("CFLAGS_{u}"), cflags);
+    env.insert(
+        format!("BINDGEN_EXTRA_CLANG_ARGS_{u}"),
+        includes
+            .iter()
+            .map(|i| format!("-I{i}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    Ok(env)
 }
 
 /// The minimum macOS of a build: the crate's own, else the row's.
@@ -199,6 +261,7 @@ pub fn plan(req: &Request<'_>, tools: &Tools, scratch: &Path) -> Result<Invocati
     }
     let mut path_prepend = Vec::new();
     let mut path_append = Vec::new();
+    let mut cwd = None;
     let args = match row.driver {
         Driver::Cargo => cargo_args("build", &row.triple, req),
         Driver::LlvmMingw | Driver::Pkgscross => {
@@ -209,6 +272,41 @@ pub fn plan(req: &Request<'_>, tools: &Tools, scratch: &Path) -> Result<Invocati
             // last on PATH: llvm-mingw's unprefixed clang and lld must never shadow the host toolchain
             path_append.push(bin);
             cargo_args("build", &row.triple, req)
+        }
+        Driver::Xwin => {
+            for (k, v) in msvc_env(row, tools)? {
+                env.insert(k, v.into());
+            }
+            cargo_args("build", &row.triple, req)
+        }
+        Driver::Ndk => {
+            // cargo-ndk sets the compiler, archiver and linker of the target and the NDK's link workarounds
+            let api = row
+                .api
+                .ok_or_else(|| fail(format!("row {} has no api", row.id)))?;
+            env.insert(
+                "ANDROID_NDK_HOME".into(),
+                tools.path("ndk", "home")?.into_os_string(),
+            );
+            path_prepend.push(parent(&tools.path("ndk", "cargo-ndk")?)?);
+            let mut a: Vec<OsString> = vec![
+                "ndk".into(),
+                "--target".into(),
+                row.triple.clone().into(),
+                "--platform".into(),
+                api.to_string().into(),
+                "--manifest-path".into(),
+                req.manifest.clone().into_os_string(),
+            ];
+            // cargo-ndk reads `cargo metadata` of its working directory, whatever the manifest path says
+            cwd = req.manifest.parent().map(Path::to_path_buf);
+            // cargo-ndk passes --manifest-path on to cargo and refuses it twice
+            let mut rest = cargo_args("build", &row.triple, req);
+            if let Some(i) = rest.iter().position(|x| x == "--manifest-path") {
+                rest.drain(i..i + 2);
+            }
+            a.extend(rest);
+            a
         }
         Driver::Zigbuild => {
             let target = match glibc(req)? {
@@ -242,7 +340,6 @@ pub fn plan(req: &Request<'_>, tools: &Tools, scratch: &Path) -> Result<Invocati
             path_prepend.push(parent(&tools.path("zigbuild", "cargo-zigbuild")?)?);
             cargo_args("zigbuild", &row.triple, req)
         }
-        other => return Err(not_yet(other)),
     };
     Ok(Invocation {
         program: "cargo".into(),
@@ -250,6 +347,7 @@ pub fn plan(req: &Request<'_>, tools: &Tools, scratch: &Path) -> Result<Invocati
         env,
         path_prepend,
         path_append,
+        cwd,
         json_messages: req.tests,
     })
 }
@@ -265,14 +363,14 @@ pub fn exports(row: &Row, tools: &Tools) -> Result<BTreeMap<String, String>> {
                 env.insert("MACOSX_DEPLOYMENT_TARGET".into(), min.clone());
             }
         }
-        Driver::LlvmMingw | Driver::Pkgscross => env = cross_env(row, tools)?.0,
+        Driver::LlvmMingw | Driver::Pkgscross | Driver::Ndk => env = cross_env(row, tools)?.0,
+        Driver::Xwin => env = msvc_env(row, tools)?,
         Driver::Zigbuild => {
             return Err(fail(format!(
                 "row {} links through cargo-zigbuild, which plain cargo cannot do: use `ccmp build --row {}` (a `cargo check --target {}` needs no variable)",
                 row.id, row.id, row.triple
             )))
         }
-        other => return Err(not_yet(other)),
     }
     Ok(env)
 }
@@ -310,7 +408,7 @@ pub fn check_output(row: &Row, min_macos: Option<&str>, bytes: &[u8]) -> Result<
                 interp.as_deref().unwrap_or("none (static)")
             ))
         }
-        Driver::LlvmMingw => {
+        Driver::LlvmMingw | Driver::Xwin => {
             let img = pe::read(bytes)?;
             let want = pe::machine_of_triple(&row.triple)
                 .ok_or_else(|| fail(format!("no PE machine is known for {}", row.triple)))?;
@@ -322,6 +420,25 @@ pub fn check_output(row: &Row, min_macos: Option<&str>, bytes: &[u8]) -> Result<
             }
             if img.imports.is_empty() {
                 return Err(fail("no import table was read from the file"));
+            }
+            if row.driver == Driver::Xwin {
+                // the MSVC ABI may import the Visual C++ runtime (a redistributable a project ships or links
+                // statically); named, not refused
+                let vc: Vec<&String> = img
+                    .imports
+                    .iter()
+                    .filter(|d| d.to_ascii_lowercase().starts_with("vcruntime"))
+                    .collect();
+                return Ok(format!(
+                    "PE machine {:#x}, {} imports{}",
+                    img.machine,
+                    img.imports.len(),
+                    if vc.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", Visual C++ runtime {vc:?}")
+                    }
+                ));
             }
             let runtime: Vec<&String> = img
                 .imports
@@ -339,7 +456,23 @@ pub fn check_output(row: &Row, min_macos: Option<&str>, bytes: &[u8]) -> Result<
                 img.imports.len()
             ))
         }
-        Driver::Zigbuild | Driver::Ndk => {
+        Driver::Ndk => {
+            let h = elf::header(bytes)?;
+            let want = elf::machine_of_triple(&row.triple)
+                .ok_or_else(|| fail(format!("no ELF machine is known for {}", row.triple)))?;
+            let interp = elf::interpreter(bytes)?;
+            if h.machine != want || interp.as_deref() != Some("/system/bin/linker64") {
+                return Err(fail(format!(
+                    "the file is ELF machine {} with interpreter {interp:?}, row {} wants machine {want} and /system/bin/linker64",
+                    h.machine, row.id
+                )));
+            }
+            Ok(format!(
+                "ELF machine {} Android, interpreter /system/bin/linker64",
+                h.machine
+            ))
+        }
+        Driver::Zigbuild => {
             let h = elf::header(bytes)?;
             let want = elf::machine_of_triple(&row.triple)
                 .ok_or_else(|| fail(format!("no ELF machine is known for {}", row.triple)))?;
@@ -383,7 +516,6 @@ pub fn check_output(row: &Row, min_macos: Option<&str>, bytes: &[u8]) -> Result<
             }
             Ok("checked".into())
         }
-        other => Err(not_yet(other)),
     }
 }
 
@@ -516,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn profiles_and_unavailable_drivers() {
+    fn profiles_map_to_cargo_arguments() {
         let t = Table::builtin();
         let mut r = req(t.row("web-wasm32").unwrap(), Settings::default(), false);
         r.profile = "dev".into();
@@ -527,13 +659,6 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--profile", "dist"]));
         assert_eq!(profile_dir("dev"), "debug");
         assert_eq!(profile_dir("dist"), "dist");
-        let e = plan(
-            &req(t.row("android-x64").unwrap(), Settings::default(), false),
-            &tools(),
-            Path::new("/s"),
-        )
-        .unwrap_err();
-        assert!(e.to_string().contains("not in this version"));
     }
 
     /// A tools file whose cross toolchains are empty files in a fresh directory.
@@ -614,6 +739,132 @@ mod tests {
             e["AR_x86_64_unknown_freebsd"],
             bin.join("x86_64-unknown-freebsd-ar").display().to_string()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ndk_runs_cargo_ndk_at_the_row_api() {
+        let t = Table::builtin();
+        let root = std::env::temp_dir().join(format!("ccmp-ndk-{}", std::process::id()));
+        let bin = root.join("ndk/toolchains/llvm/prebuilt/linux-x86_64/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for f in [
+            "x86_64-linux-android21-clang",
+            "x86_64-linux-android21-clang++",
+            "llvm-ar",
+        ] {
+            std::fs::write(bin.join(f), "").unwrap();
+        }
+        std::fs::write(root.join("cargo-ndk"), "").unwrap();
+        let tools = Tools::parse(&format!(
+            r#"{{"schema": 1, "drivers": {{"ndk": {{"home": "{}", "cargo-ndk": "{}"}}}}}}"#,
+            root.join("ndk").display(),
+            root.join("cargo-ndk").display()
+        ))
+        .unwrap();
+        let row = t.row("android-x64").unwrap();
+        let inv = plan(
+            &req(row, Settings::default(), false),
+            &tools,
+            Path::new("/s"),
+        )
+        .unwrap();
+        let a = strings(&inv.args);
+        assert_eq!(
+            a[..8],
+            [
+                "ndk",
+                "--target",
+                "x86_64-linux-android",
+                "--platform",
+                "21",
+                "--manifest-path",
+                "/w/Cargo.toml",
+                "build"
+            ]
+        );
+        assert_eq!(a.iter().filter(|x| *x == "--manifest-path").count(), 1);
+        assert_eq!(inv.cwd.as_deref(), Some(Path::new("/w")));
+        assert_eq!(
+            inv.env["ANDROID_NDK_HOME"],
+            root.join("ndk").into_os_string()
+        );
+        assert_eq!(inv.path_prepend, std::slice::from_ref(&root));
+        let e = exports(row, &tools).unwrap();
+        assert_eq!(
+            e["CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"],
+            bin.join("x86_64-linux-android21-clang")
+                .display()
+                .to_string()
+        );
+        assert!(check_output(
+            row,
+            None,
+            &elf::tests::with_interp(elf::EM_X86_64, 0, "/system/bin/linker64")
+        )
+        .is_ok());
+        assert!(check_output(
+            row,
+            None,
+            &elf::tests::with_interp(elf::EM_X86_64, 0, "/lib64/ld-linux-x86-64.so.2")
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn xwin_reads_a_splat_and_names_the_msvc_tools_per_target() {
+        let t = Table::builtin();
+        let root = std::env::temp_dir().join(format!("ccmp-xwin-{}", std::process::id()));
+        for d in [
+            "splat/crt/include",
+            "splat/sdk/include/ucrt",
+            "splat/sdk/include/um",
+            "splat/sdk/include/shared",
+            "splat/sdk/include/winrt",
+            "splat/crt/lib/x86_64",
+            "splat/sdk/lib/um/x86_64",
+            "splat/sdk/lib/ucrt/x86_64",
+            "llvm",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["clang-cl", "lld-link", "llvm-lib"] {
+            std::fs::write(root.join("llvm").join(f), "").unwrap();
+        }
+        let tools = Tools::parse(&format!(
+            r#"{{"schema": 1, "drivers": {{"xwin": {{"sdk": "{}", "llvm": "{}"}}}}}}"#,
+            root.join("splat").display(),
+            root.join("llvm").display()
+        ))
+        .unwrap();
+        let row = t.row("windows-x64-msvc").unwrap();
+        let inv = plan(
+            &req(row, Settings::default(), false),
+            &tools,
+            Path::new("/s"),
+        )
+        .unwrap();
+        let s = |k: &str| inv.env[k].to_string_lossy().into_owned();
+        assert_eq!(
+            s("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"),
+            root.join("llvm/lld-link").display().to_string()
+        );
+        assert!(
+            s("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS").contains(&format!(
+                "-Lnative={}",
+                root.join("splat/sdk/lib/ucrt/x86_64").display()
+            ))
+        );
+        assert!(s("CFLAGS_x86_64_pc_windows_msvc").contains("/imsvc "));
+        assert!(s("CXXFLAGS_x86_64_pc_windows_msvc").ends_with("/EHsc"));
+        assert!(!inv.env.contains_key("LIB") && !inv.env.contains_key("CC"));
+        assert_eq!(strings(&inv.args)[0], "build");
+        assert_eq!(exports(row, &tools).unwrap().len(), 8);
+        let img = pe::tests::image(pe::MACHINE_AMD64, &["KERNEL32.dll", "VCRUNTIME140.dll"]);
+        assert!(check_output(row, None, &img)
+            .unwrap()
+            .contains("Visual C++ runtime"));
         let _ = std::fs::remove_dir_all(root);
     }
 

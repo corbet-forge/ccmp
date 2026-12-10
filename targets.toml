@@ -15,7 +15,7 @@
 #   aliases    older ids (optional)
 #   glibc      zigbuild on *-linux-gnu: the glibc baseline the binary links against
 #   min-macos  apple: the minimum macOS written into and checked on every Mach-O slice
-#   api        ndk: the Android platform level
+#   api        ndk: the Android platform level (required there)
 schema = 1
 
 # The test classes. `tested` marks a class whose run makes a row "tested" in a release receipt; every other
@@ -98,15 +98,18 @@ executor = "freebsd"
 
 # ---- Android ----
 
+# api: the lowest Android platform level the binaries load on (21 is the lowest the NDK supports).
 [row.android-x64]
 triple = "x86_64-linux-android"
 driver = "ndk"
+api = 21
 test = "native"
 executor = "android"
 
 [row.android-arm64]
 triple = "aarch64-linux-android"
 driver = "ndk"
+api = 21
 test = "none"
 
 # ---- WebAssembly ----

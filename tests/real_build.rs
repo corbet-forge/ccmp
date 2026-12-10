@@ -233,3 +233,28 @@ fn a_test_bundle_runs_on_its_executor() {
         "the executor leaves nothing below the root"
     );
 }
+
+#[test]
+#[ignore = "needs the real tools (CCMP_TOOLS)"]
+fn android_binaries_name_the_android_loader() {
+    for (row, machine) in [("android-x64", 62), ("android-arm64", 183)] {
+        let m = build(row);
+        assert_eq!(
+            m["files"][0]["check"],
+            format!("ELF machine {machine} Android, interpreter /system/bin/linker64")
+        );
+        assert_eq!(m["tools"]["ndk"], "29.0.14206865");
+    }
+}
+
+#[test]
+#[ignore = "needs the real tools (CCMP_TOOLS)"]
+fn the_msvc_row_links_against_the_read_only_splat() {
+    let m = build("windows-x64-msvc");
+    let check = m["files"][0]["check"].as_str().unwrap();
+    assert!(check.starts_with("PE machine 0x8664,"), "{check}");
+    assert!(m["tools"]["windows-sdk"]
+        .as_str()
+        .unwrap()
+        .starts_with("10."));
+}

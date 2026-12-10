@@ -287,8 +287,7 @@ fn doctor() -> Result<()> {
             .map(|r| r.id.as_str())
             .collect();
         let state = match tools.check(d) {
-            Ok(()) if driver::available(d) => "ready".to_owned(),
-            Ok(()) => "tools present, driver not in this version".to_owned(),
+            Ok(()) => "ready".to_owned(),
             Err(e) => {
                 if tools::needs(d)
                     .iter()

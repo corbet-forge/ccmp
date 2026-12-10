@@ -260,9 +260,6 @@ pub fn run(
     out: &Path,
 ) -> Result<Manifest> {
     let row = req.row;
-    if !driver::available(row.driver) {
-        return Err(driver::not_yet(row.driver));
-    }
     tools.check(row.driver)?;
     let started = Instant::now();
     let scratch = Scratch::new()?;
@@ -301,7 +298,7 @@ pub fn run(
         .envs(&inv.env)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("PATH", &path)
-        .current_dir(&scratch.0);
+        .current_dir(inv.cwd.as_deref().unwrap_or(&scratch.0));
     eprintln!(
         "ccmp: {} {} (row {}, driver {})",
         inv.program.to_string_lossy(),
@@ -492,6 +489,52 @@ pub fn run(
             ids.insert(
                 "clang".to_owned(),
                 identity(&root.join("bin/clang"), &["--version"]),
+            );
+        }
+        Driver::Ndk => {
+            let home = tools.path("ndk", "home")?;
+            let revision = std::fs::read_to_string(home.join("source.properties"))
+                .ok()
+                .and_then(|t| {
+                    t.lines()
+                        .find_map(|l| l.strip_prefix("Pkg.Revision = ").map(str::to_owned))
+                })
+                .unwrap_or_else(|| "unknown".into());
+            ids.insert("ndk".to_owned(), revision);
+            // cargo-ndk answers only when cargo is its caller
+            let version = Command::new(tools.path("ndk", "cargo-ndk")?)
+                .args(["ndk", "--version"])
+                .env("CARGO", "cargo")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_else(|e| format!("unavailable: {e}"));
+            ids.insert("cargo-ndk".to_owned(), version);
+        }
+        Driver::Xwin => {
+            let sdk = tools.path("xwin", "sdk")?;
+            let mut versions: Vec<String> = std::fs::read_dir(sdk.join("sdk/include"))
+                .map(|d| {
+                    d.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            versions.sort();
+            ids.insert("windows-sdk".to_owned(), versions.join(" "));
+            // the splat's own record of the packages it holds
+            ids.insert(
+                "xwin-splat".to_owned(),
+                std::fs::read(sdk.join("DONE"))
+                    .map(|b| format!("DONE sha256 {}", &sha256_hex(&b)[..16]))
+                    .unwrap_or_else(|_| "no DONE record".into()),
+            );
+            ids.insert(
+                "clang-cl".to_owned(),
+                identity(
+                    &tools.path("xwin", "llvm")?.join("clang-cl"),
+                    &["--version"],
+                ),
             );
         }
         Driver::Pkgscross => {

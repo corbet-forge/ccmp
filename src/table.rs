@@ -283,6 +283,9 @@ impl Table {
             if r.api.is_some() && r.driver != Driver::Ndk {
                 return Err(fail(format!("{at}: api belongs to ndk rows only")));
             }
+            if r.driver == Driver::Ndk && r.api.is_none() {
+                return Err(fail(format!("{at}: an ndk row declares api")));
+            }
             for alias in &r.aliases {
                 if !valid_alias(alias) {
                     return Err(fail(format!(

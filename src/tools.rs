@@ -9,7 +9,9 @@
 //!     "zigbuild": { "zig": "/…/bin/zig", "cargo-zigbuild": "/…/bin/cargo-zigbuild" },
 //!     "apple":    { "sdk": "/…/MacOSX.sdk", "sdk-version": "14.4", "rcodesign": "/…/bin/rcodesign" },
 //!     "llvm-mingw": { "root": "/…/llvm-mingw" },
-//!     "pkgscross": { "x86_64-unknown-freebsd": "/…/x86_64-unknown-freebsd-clang-wrapper" } } }
+//!     "pkgscross": { "x86_64-unknown-freebsd": "/…/x86_64-unknown-freebsd-clang-wrapper" },
+//!     "ndk": { "home": "/…/ndk/<version>", "cargo-ndk": "/…/bin/cargo-ndk" },
+//!     "xwin": { "sdk": "/…/xwin-splat", "llvm": "/…/llvm-bin" } } }
 //! ```
 
 use crate::table::Driver;
@@ -39,7 +41,7 @@ pub fn needs(driver: Driver) -> &'static [(&'static str, &'static str, bool)] {
         Driver::LlvmMingw => &[("llvm-mingw", "root", true)],
         Driver::Pkgscross => &[("pkgscross", "x86_64-unknown-freebsd", true)],
         Driver::Ndk => &[("ndk", "home", true), ("ndk", "cargo-ndk", true)],
-        Driver::Xwin => &[("xwin", "cargo-xwin", true)],
+        Driver::Xwin => &[("xwin", "sdk", true), ("xwin", "llvm", true)],
     }
 }
 
@@ -152,7 +154,7 @@ mod tests {
     #[test]
     fn a_path_must_exist() {
         let t = Tools::parse(
-            r#"{"schema": 1, "drivers": {"xwin": {"cargo-xwin": "/nonexistent/cargo-xwin"}}}"#,
+            r#"{"schema": 1, "drivers": {"xwin": {"sdk": "/nonexistent/xwin", "llvm": "/"}}}"#,
         )
         .unwrap();
         assert!(t
