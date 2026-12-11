@@ -109,10 +109,7 @@ fn build(mut args: Args) -> Result<()> {
         };
         let claim = ccmp::bundle::Root::claim(&dir, true)?;
         let top = ccmp::bundle::git_top(ws.root())?;
-        let ws_rel = ws
-            .root()
-            .strip_prefix(&top)
-            .map_err(|_| fail("the workspace is not below its Git top"))?;
+        let ws_rel = ccmp::bundle::relative_to_top(&top, ws.root(), "the workspace")?;
         let mut paths = vec![if ws_rel.as_os_str().is_empty() {
             ".".to_owned()
         } else {
@@ -120,10 +117,14 @@ fn build(mut args: Args) -> Result<()> {
         }];
         paths.extend(sources);
         let copied = ccmp::bundle::copy_tracked(&top, &paths, &claim.src())?;
-        let manifest_rel = manifest
-            .strip_prefix(&top)
-            .map_err(|_| fail("the manifest is not below the Git top"))?;
-        (Some((claim, manifest_rel.to_path_buf())), copied)
+        // the manifest's directory is resolved, its own name is kept (a manifest may itself be a link)
+        let manifest_rel = ccmp::bundle::relative_to_top(
+            &top,
+            manifest.parent().unwrap_or(Path::new("/")),
+            "the manifest",
+        )?
+        .join(manifest.file_name().unwrap_or_default());
+        (Some((claim, manifest_rel)), copied)
     } else {
         (None, Vec::new())
     };

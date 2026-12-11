@@ -114,6 +114,10 @@ test = "none"
 
 # ---- WebAssembly ----
 
+# Both rows are `native` for the executor role (the host that has a WebAssembly runtime). `ccmp build --tests` builds
+# their bundle; `ccmp test` starts native executables only and refuses it, so a caller runs these two with its own
+# runtime.
+
 [row.web-wasm32]
 triple = "wasm32-unknown-unknown"
 driver = "cargo"

@@ -46,17 +46,28 @@ pub struct Suite {
     /// The fixed root of the build; the executor recreates `src/` and `target/` below it.
     pub root: String,
     pub tests: Vec<Test>,
+    /// The binaries built beside the tests, by cargo's name of the target: the path of each, relative to the root
+    /// and below `target/`. The executor sets `CARGO_BIN_EXE_<name>` to it, as `cargo test` does.
+    #[serde(default)]
+    pub bins: BTreeMap<String, String>,
     /// Every file of the bundle but `suite.json`, relative to the root: its sha256, or `link:<target>`.
     pub files: BTreeMap<String, String>,
 }
 
-/// A relative path of plain components below `src/` or `target/`.
+/// A relative path of plain components below `src/` or `target/`, in its one spelling (no `//`, `/./` or trailing
+/// `/`), so that two names of one file are never two strings.
 fn inside(p: &str) -> bool {
     let path = Path::new(p);
     let mut parts = path.components();
     matches!(parts.next(), Some(Component::Normal(first)) if first == "src" || first == "target")
         && path.components().all(|c| matches!(c, Component::Normal(_)))
         && !p.contains('\\')
+        && path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+            == p
 }
 
 impl Suite {
@@ -78,8 +89,31 @@ impl Suite {
                 "suite.json names `{bad}`, outside src/ and target/"
             )));
         }
+        // a file or a link is a leaf: nothing is made below it, so no write ever goes through a link
+        for name in self.files.keys() {
+            let below = format!("{name}/");
+            if let Some((inner, _)) = self.files.range(below.clone()..).next() {
+                if inner.starts_with(&below) {
+                    return Err(fail(format!(
+                        "suite.json lists `{inner}` below `{name}`, which is a file or a link"
+                    )));
+                }
+            }
+        }
         if self.tests.is_empty() {
             return Err(fail("suite.json lists no test executable"));
+        }
+        for (name, path) in &self.bins {
+            let file = self.files.get(path);
+            if name.is_empty()
+                || name.contains(['=', '\0'])
+                || !path.starts_with("target/")
+                || file.is_none_or(|v| v.starts_with(LINK))
+            {
+                return Err(fail(format!(
+                    "binary `{name}` is `{path}`, not a file of the bundle below target/"
+                )));
+            }
         }
         for t in &self.tests {
             let file = self.files.get(&t.exe);
@@ -107,7 +141,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub fn sha256_file(path: &Path) -> Result<String> {
     let mut f = File::open(path).map_err(|e| fail(format!("{}: {e}", path.display())))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
@@ -121,7 +155,7 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The value of one file in [`Suite::files`].
+/// The value of one file in [`Suite::files`]: the sha256 of a file's content (a link is not followed), or the link.
 pub fn fingerprint(path: &Path) -> Result<String> {
     let m =
         std::fs::symlink_metadata(path).map_err(|e| fail(format!("{}: {e}", path.display())))?;
@@ -308,6 +342,21 @@ pub fn git_top(dir: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// `path` relative to the Git top. Both are resolved first: Git reports the top with symbolic links resolved, a path
+/// given on the command line may still contain some.
+pub fn relative_to_top(top: &Path, path: &Path, what: &str) -> Result<PathBuf> {
+    let real =
+        |p: &Path| std::fs::canonicalize(p).map_err(|e| fail(format!("{}: {e}", p.display())));
+    let (top, path) = (real(top)?, real(path)?);
+    path.strip_prefix(&top).map(Path::to_path_buf).map_err(|_| {
+        fail(format!(
+            "{what} {} is not below its Git top {}",
+            path.display(),
+            top.display()
+        ))
+    })
+}
+
 /// Copy the tracked files of `paths` (relative to the Git top `top`) from the working tree into `dst`, keeping
 /// their relative paths, their executable bits and their symbolic links. Returns the copied paths, sorted.
 pub fn copy_tracked(top: &Path, paths: &[String], dst: &Path) -> Result<Vec<String>> {
@@ -441,6 +490,7 @@ pub fn read_suite(path: &Path) -> Result<Suite> {
 /// Unpack the archive below the claimed root: every listed file exactly once, each with the listed sha256, nothing
 /// else. Symbolic links are made last, so no file is ever written through one.
 pub fn unpack(path: &Path, suite: &Suite, root: &Root) -> Result<()> {
+    suite.check()?;
     let mut a = open(path)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut links = Vec::new();
@@ -553,6 +603,7 @@ mod tests {
                 exe: "target/t/debug/deps/app-1".into(),
                 cwd: "src/app".into(),
             }],
+            bins: BTreeMap::new(),
             files,
         }
     }
@@ -566,6 +617,9 @@ mod tests {
             "lib/a",
             "./src/a",
             "src\\..\\x",
+            "src//a",
+            "src/./a",
+            "src/a/",
             "",
         ] {
             assert!(!inside(bad), "{bad}");
@@ -684,6 +738,120 @@ mod tests {
         let root = Root::claim(&base, true).unwrap();
         assert!(root.target().join("x").is_dir());
         drop(root);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn with_files(files: &[(&str, &str)]) -> Suite {
+        let mut s = suite(
+            Path::new("/r"),
+            files
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        );
+        s.files
+            .entry("target/t/debug/deps/app-1".into())
+            .or_insert("00".into());
+        s
+    }
+
+    #[test]
+    fn nothing_is_made_below_a_file_or_a_link() {
+        // a link below a link: an unpack would write through the first one
+        let e = with_files(&[("src/a", "link:/elsewhere"), ("src/a/b", "link:x")])
+            .check()
+            .unwrap_err();
+        assert!(e.to_string().contains("`src/a/b` below `src/a`"), "{e}");
+        // a file below a link, a link below a file, a file below a file
+        for (outer, inner) in [("link:/elsewhere", "00"), ("00", "link:x"), ("00", "11")] {
+            assert!(
+                with_files(&[("src/a", outer), ("src/a/b", inner)])
+                    .check()
+                    .is_err(),
+                "{outer} / {inner}"
+            );
+        }
+        // names that merely share a prefix are not nested
+        with_files(&[
+            ("src/a", "link:/elsewhere"),
+            ("src/ab", "00"),
+            ("src/a.txt", "link:ab"),
+            ("src/b/c", "11"),
+        ])
+        .check()
+        .unwrap();
+    }
+
+    #[test]
+    fn binaries_are_files_of_the_bundle() {
+        let mut s = with_files(&[
+            ("target/t/debug/app", "11"),
+            ("target/t/debug/lnk", "link:app"),
+        ]);
+        s.bins.insert("app".into(), "target/t/debug/app".into());
+        s.check().unwrap();
+        for (name, path) in [
+            ("app", "target/t/debug/missing"),
+            ("app", "target/t/debug/lnk"),
+            ("app", "src/app"),
+            ("", "target/t/debug/app"),
+            ("a=b", "target/t/debug/app"),
+        ] {
+            let mut bad = s.clone();
+            bad.bins.clear();
+            bad.bins.insert(name.into(), path.into());
+            assert!(bad.check().is_err(), "{name:?} {path}");
+        }
+    }
+
+    #[test]
+    fn a_suite_is_checked_again_before_it_is_unpacked() {
+        let base = temp("recheck");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("app-1"), "x").unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert("target/t/debug/deps/app-1".to_owned(), base.join("app-1"));
+        let files = entries
+            .iter()
+            .map(|(k, v)| (k.clone(), fingerprint(v).unwrap()))
+            .collect();
+        let s = suite(&base.join("root"), files);
+        let a = base.join("a.tar.gz");
+        write(&a, &s, &entries).unwrap();
+        let root = Root::claim(&base.join("root"), false).unwrap();
+        let mut bad = s.clone();
+        bad.files.insert("src/l".into(), "link:/elsewhere".into());
+        bad.files.insert("src/l/b".into(), "link:x".into());
+        let e = unpack(&a, &bad, &root).unwrap_err();
+        assert!(e.to_string().contains("below"), "{e}");
+        drop(root);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_resolved_where_a_file_is_hashed_or_placed() {
+        use std::os::unix::fs::symlink;
+        let base = temp("links");
+        std::fs::create_dir_all(base.join("real/sub")).unwrap();
+        std::fs::write(base.join("real/sub/f"), "content").unwrap();
+        symlink("real", base.join("via")).unwrap();
+        // a path given through a link is below the Git top that Git reports resolved
+        let rel =
+            relative_to_top(&base.join("real"), &base.join("via/sub"), "the workspace").unwrap();
+        assert_eq!(rel, Path::new("sub"));
+        let top_via_link = relative_to_top(&base.join("via"), &base.join("real/sub"), "x").unwrap();
+        assert_eq!(top_via_link, Path::new("sub"));
+        let e = relative_to_top(&base.join("real/sub"), &base.join("real"), "the workspace")
+            .unwrap_err();
+        assert!(e.to_string().contains("not below its Git top"), "{e}");
+        // the content hash of a file reached through a link is that of the file, a fingerprint of the link is the link
+        symlink("real/sub/f", base.join("flink")).unwrap();
+        assert_eq!(
+            sha256_file(&base.join("flink")).unwrap(),
+            sha256_hex(b"content")
+        );
+        assert_eq!(fingerprint(&base.join("flink")).unwrap(), "link:real/sub/f");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

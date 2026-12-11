@@ -72,8 +72,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 pub struct Artifacts {
     /// Test executables (`compiler-artifact` of a test profile) and the package directory of each.
     pub tests: Vec<(PathBuf, PathBuf)>,
-    /// The binaries built beside them (integration tests drive them through `CARGO_BIN_EXE_<name>`).
-    pub bins: Vec<PathBuf>,
+    /// The binaries built beside them, by cargo's name of the target (integration tests drive them through
+    /// `CARGO_BIN_EXE_<name>`).
+    pub bins: Vec<(String, PathBuf)>,
 }
 
 pub fn artifacts(stdout: &[u8]) -> Artifacts {
@@ -97,7 +98,12 @@ pub fn artifacts(stdout: &[u8]) -> Artifacts {
             .as_array()
             .is_some_and(|k| k.iter().any(|k| k == "bin"))
         {
-            a.bins.push(exe);
+            let name = m["target"]["name"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| exe.file_stem().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            a.bins.push((name, exe));
         }
     }
     a.tests.sort();
@@ -375,11 +381,25 @@ pub fn run(
         let mut entries: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut checks = BTreeMap::new();
         let mut tests = Vec::new();
-        for exe in found.tests.iter().map(|(e, _)| e).chain(&found.bins) {
+        for exe in found
+            .tests
+            .iter()
+            .map(|(e, _)| e)
+            .chain(found.bins.iter().map(|(_, e)| e))
+        {
             let name = format!("target/{}", relative(exe, target_dir, "the executable")?);
             let staged = stage.join(&name);
             checks.insert(name.clone(), finish(row, req, tools, exe, &staged)?);
             entries.insert(name, staged);
+        }
+        let mut bins = BTreeMap::new();
+        for (name, exe) in &found.bins {
+            let path = format!("target/{}", relative(exe, target_dir, "the binary")?);
+            if bins.insert(name.clone(), path).is_some() {
+                return Err(fail(format!(
+                    "two binaries are named `{name}`: CARGO_BIN_EXE_{name} could name only one; select one package with -p"
+                )));
+            }
         }
         for (exe, dir) in &found.tests {
             tests.push(bundle::Test {
@@ -402,6 +422,7 @@ pub fn run(
             triple: row.triple.clone(),
             root: root.display().to_string(),
             tests,
+            bins,
             files: fingerprints,
         };
         let name = format!("tests-{}.tar.gz", row.id);
@@ -583,7 +604,7 @@ mod tests {
     #[test]
     fn test_and_binary_artifacts_come_from_cargo_messages() {
         let out = br#"{"reason":"compiler-artifact","manifest_path":"/r/src/app/Cargo.toml","target":{"kind":["bin"]},"profile":{"test":true},"executable":"/r/target/t/debug/deps/app-1"}
-{"reason":"compiler-artifact","manifest_path":"/r/src/app/Cargo.toml","target":{"kind":["bin"]},"profile":{"test":false},"executable":"/r/target/t/debug/app"}
+{"reason":"compiler-artifact","manifest_path":"/r/src/app/Cargo.toml","target":{"kind":["bin"],"name":"app-cli"},"profile":{"test":false},"executable":"/r/target/t/debug/app"}
 {"reason":"compiler-artifact","manifest_path":"/r/src/lib/Cargo.toml","target":{"kind":["lib"]},"profile":{"test":false},"executable":null}
 {"reason":"build-finished","success":true}
 not json
@@ -602,7 +623,10 @@ not json
                 )
             ]
         );
-        assert_eq!(a.bins, [PathBuf::from("/r/target/t/debug/app")]);
+        assert_eq!(
+            a.bins,
+            [("app-cli".to_owned(), PathBuf::from("/r/target/t/debug/app"))]
+        );
         assert_eq!(
             relative(Path::new("/r/target/t/x"), Path::new("/r/target"), "x").unwrap(),
             "t/x"

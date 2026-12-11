@@ -1,7 +1,8 @@
 //! Real builds of the fixture crate `tests/fixtures/hello` with the real tools.
 //!
-//! Ignored by default: they need the tools file (`CCMP_TOOLS`) of a host that provides the zigbuild and apple
-//! drivers. Run: `CCMP_TOOLS=/path/tools.json cargo test --test real_build -- --ignored`.
+//! Ignored by default: they need the tools file (`CCMP_TOOLS`) of a host that provides every driver of the table
+//! (zigbuild, apple, llvm-mingw, pkgscross, ndk, xwin). Run:
+//! `CCMP_TOOLS=/path/tools.json cargo test --test real_build -- --ignored`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,12 +32,34 @@ fn ccmp(args: &[&str]) -> std::process::Output {
         .expect("run ccmp")
 }
 
-fn manifest(row: &str) -> serde_json::Value {
-    let path = target_dir()
-        .join("ccmp")
-        .join(row)
-        .join(format!("ccmp-{row}.json"));
+/// One value of the tools file of this host.
+fn tool(driver: &str, key: &str) -> String {
+    let path = std::env::var_os("CCMP_TOOLS").expect("CCMP_TOOLS");
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    file["drivers"][driver][key]
+        .as_str()
+        .unwrap_or_else(|| panic!("the tools file has no {driver}.{key}"))
+        .to_owned()
+}
+
+/// The manifest of a row in an output directory.
+/// The revision the NDK of the tools file names in its `source.properties`.
+fn ndk_revision() -> String {
+    let props = Path::new(&tool("ndk", "home")).join("source.properties");
+    std::fs::read_to_string(&props)
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("Pkg.Revision = ").map(str::to_owned))
+        .expect("Pkg.Revision")
+}
+
+fn manifest_in(dir: &Path, row: &str) -> serde_json::Value {
+    let path = dir.join(format!("ccmp-{row}.json"));
     serde_json::from_slice(&std::fs::read(&path).expect("manifest")).expect("json")
+}
+
+fn manifest(row: &str) -> serde_json::Value {
+    manifest_in(&target_dir().join("ccmp").join(row), row)
 }
 
 fn build(row: &str) -> serde_json::Value {
@@ -85,7 +108,7 @@ fn apple_rows_are_signed_say_their_minimum_and_rebuild_to_the_same_bytes() {
             first["files"][0]["check"],
             format!("Mach-O {arch} minos 11.0")
         );
-        assert_eq!(first["tools"]["macos-sdk"], "14.4");
+        assert_eq!(first["tools"]["macos-sdk"], tool("apple", "sdk-version"));
         // a relink of the same inputs gives the same bytes
         let main = fixture().join("src/main.rs");
         let text = std::fs::read(&main).unwrap();
@@ -103,9 +126,12 @@ fn apple_rows_are_signed_say_their_minimum_and_rebuild_to_the_same_bytes() {
     assert!(has(&arm) && !has(&x86));
 }
 
+/// A test build of a signed macOS row: the bundle holds the test executables, the binary they drive and the sources,
+/// each finished by the apple driver.
 #[test]
 #[ignore = "needs the real tools (CCMP_TOOLS)"]
 fn a_test_build_leaves_the_test_executables_and_their_suite() {
+    let root = target_dir().join("xroot").join("bundle-macos-x64");
     // its own output directory: the other tests write ccmp/macos-x64 at the same time
     let out_dir = target_dir().join("ccmp-tests");
     let out = ccmp(&[
@@ -115,6 +141,8 @@ fn a_test_build_leaves_the_test_executables_and_their_suite() {
         "--tests",
         "--profile",
         "dev",
+        "--root",
+        root.to_str().unwrap(),
         "--out",
         out_dir.to_str().unwrap(),
     ]);
@@ -123,14 +151,27 @@ fn a_test_build_leaves_the_test_executables_and_their_suite() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let dir = out_dir.join("tests-macos-x64");
-    let suite: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("suite.json")).unwrap()).unwrap();
-    let tests = suite["tests"].as_array().unwrap();
-    assert_eq!(tests.len(), 1);
-    let name = tests[0].as_str().unwrap();
-    assert!(name.starts_with("hello-"));
-    assert!(dir.join(name).is_file());
+    let suite = ccmp::bundle::read_suite(&out_dir.join("tests-macos-x64.tar.gz")).unwrap();
+    assert_eq!(
+        (suite.row.as_str(), suite.triple.as_str()),
+        ("macos-x64", "x86_64-apple-darwin")
+    );
+    assert_eq!(suite.root, root.display().to_string());
+    // the unit tests of the binary and the integration test, both run in the package directory of the fixture
+    assert_eq!(suite.tests.len(), 2);
+    for t in &suite.tests {
+        assert!(t.exe.starts_with("target/") && suite.files.contains_key(&t.exe));
+        assert!(t.cwd.ends_with("tests/fixtures/hello"), "{}", t.cwd);
+    }
+    assert!(suite.bins["hello"].starts_with("target/"));
+    assert!(suite
+        .files
+        .contains_key("src/tests/fixtures/hello/data/greeting.txt"));
+    let m = manifest_in(&out_dir, "macos-x64");
+    assert!(m["files"][0]["check"]
+        .as_str()
+        .unwrap()
+        .ends_with("Mach-O x86_64 minos 11.0"));
 }
 
 #[test]
@@ -243,7 +284,7 @@ fn android_binaries_name_the_android_loader() {
             m["files"][0]["check"],
             format!("ELF machine {machine} Android, interpreter /system/bin/linker64")
         );
-        assert_eq!(m["tools"]["ndk"], "29.0.14206865");
+        assert_eq!(m["tools"]["ndk"], ndk_revision());
     }
 }
 

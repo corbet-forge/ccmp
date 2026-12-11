@@ -104,16 +104,24 @@ The root is `--root DIR`, by default `/var/tmp/ccmp-<workspace>-<row>`. It must 
 not writable by group or others; a lock in it refuses a second ccmp on the same root, and a tree ccmp did not make is
 never written over. On Windows the same path resolves on the current drive.
 
-The bundle holds `suite.json` (row, triple, root, each test executable with the directory it runs in, the sha256 of
-every file) and the files below `src/` and `target/`. It is deterministic: entries in name order, owner 0, time 0,
-modes 0644 or 0755.
+The bundle holds `suite.json` (row, triple, root, each test executable with the directory it runs in, each binary by
+name, the sha256 of every file) and the files below `src/` and `target/`. It is deterministic: entries in name order,
+owner 0, time 0, modes 0644 or 0755. A suite is refused when a name has two spellings (`src//a`, `src/./a`) or when
+something lies below a file or a link, so that no file is ever written through a link.
 
 `ccmp test --bundle FILE` runs on a host of the row's own system only. It unpacks the bundle at its root (each file
 checked against `suite.json`, links made last), runs every test executable in its package directory as `cargo test`
-does, and removes the tree afterwards. `--skip FILE` names tests to leave out (one exact name per line, `#` starts a
-comment), `--report FILE` writes the counts per executable, arguments after `--` go to every test executable. The
-exit status is 0 only when every executable passed and at least one test ran. Doc tests are not executables and are
-not part of a bundle.
+does, and removes the tree afterwards. Of the variables `cargo test` sets, a test executable gets `CARGO_MANIFEST_DIR`
+(its package directory) and `CARGO_BIN_EXE_<name>` (each binary of the bundle); the others (`CARGO_PKG_*`, ...) are
+compiled into the executable and are not set at run time. `--skip FILE` names tests to leave out (one exact name per
+line, `#` starts a comment), `--report FILE` writes the counts per executable, arguments after `--` go to every test
+executable. The exit status is 0 only when every executable passed and at least one test ran. Doc tests are not
+executables and are not part of a bundle.
+
+`ccmp test` starts native executables only. The two WebAssembly rows (`web-wasm32`, `wasi-wasm32`) are `native` in the
+table: their executor role is the host that has a WebAssembly runtime. `ccmp build --tests` builds their bundle, and
+`ccmp test` refuses it (`needs a WebAssembly runtime`); a caller that tests those rows runs the executables with its own
+runtime.
 
 ## Tests
 

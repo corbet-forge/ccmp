@@ -33,6 +33,11 @@ mod tests {
     /// recreated the tree at the root of the build.
     #[test]
     fn the_source_tree_is_where_it_was_built() {
+        // the variable `cargo test` sets at run time names the same directory
+        assert_eq!(
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            env!("CARGO_MANIFEST_DIR")
+        );
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/greeting.txt");
         assert_eq!(std::fs::read_to_string(p).unwrap(), "fixture data\n");
         // cargo test runs in the package directory
