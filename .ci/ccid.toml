@@ -4,6 +4,10 @@ project = "ccmp"
 [render]
 render_schema = 3
 
+# Both jobs below give the verdict of every commit (schema 3 runs only verdict jobs per commit; a workflow holds verdict jobs only)
+[verdict]
+jobs = ["verify", "windows-compile"]
+
 # Formatting, Clippy with warnings denied and the unit tests. The real builds (tests/real_build.rs) need the
 # tools file of a host with the drivers and run by hand.
 [checks.test]

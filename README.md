@@ -1,5 +1,9 @@
 # ccmp
 
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
 One target table and one tool for compiling and cross-compiling Rust projects.
 
 Every target a project is built for is a row of [`targets.toml`](targets.toml): its Rust triple, the driver that
